@@ -71,6 +71,147 @@ pub struct UpstreamTarget {
     pub model_name: String,
 }
 
+/// Forwarding target returned by a model host once a request's model is ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyTarget {
+    /// TCP port of the ready engine instance.
+    pub port: u16,
+    /// Canonical public alias of the ready model.
+    pub model_name: String,
+}
+
+/// How the gateway should answer `GET /v1/models`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelsView {
+    /// Proxy the engine's own `/v1/models` response unchanged from this port.
+    PassThrough {
+        /// TCP port of the ready engine instance.
+        port: u16,
+    },
+    /// Return a minimal static OpenAI model list containing only these aliases.
+    Static {
+        /// Public aliases that should appear in the list.
+        aliases: Vec<String>,
+    },
+}
+
+/// Failures produced while resolving or auto-loading the requested model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoLoadError {
+    /// The request omitted the `model` field or sent an empty value.
+    ModelRequired {
+        /// Aliases the client can use right now.
+        available: Vec<String>,
+    },
+    /// The requested alias is unknown or not enabled for automatic loading.
+    UnknownModel {
+        /// Raw requested model string.
+        requested: String,
+        /// Aliases the client can use right now.
+        available: Vec<String>,
+    },
+    /// The running or currently loading model blocks this request.
+    Conflict {
+        /// Human-readable explanation.
+        message: String,
+    },
+    /// Waiting for an in-progress load exceeded the host timeout.
+    Timeout {
+        /// Requested alias.
+        alias: String,
+        /// Timeout in seconds.
+        timeout_secs: u64,
+    },
+    /// Launching or loading the model failed.
+    LaunchFailed {
+        /// Requested alias.
+        alias: String,
+        /// Underlying failure detail.
+        message: String,
+    },
+}
+
+impl AutoLoadError {
+    /// HTTP status the gateway should return for this failure.
+    #[must_use]
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::ModelRequired { .. } | Self::UnknownModel { .. } => StatusCode::BAD_REQUEST,
+            Self::Conflict { .. } => StatusCode::CONFLICT,
+            Self::Timeout { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::LaunchFailed { .. } => StatusCode::BAD_GATEWAY,
+        }
+    }
+
+    /// Stable OpenAI-style error `type` string.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::ModelRequired { .. } => "invalid_request",
+            Self::UnknownModel { .. } => "model_not_found",
+            Self::Conflict { .. } => "model_conflict",
+            Self::Timeout { .. } => "model_load_timeout",
+            Self::LaunchFailed { .. } => "model_load_failed",
+        }
+    }
+
+    /// Human-readable error message.
+    #[must_use]
+    pub fn message(&self) -> String {
+        fn list(available: &[String]) -> String {
+            if available.is_empty() {
+                "(none)".to_owned()
+            } else {
+                available.join(", ")
+            }
+        }
+        match self {
+            Self::ModelRequired { available } => {
+                format!("model is required; available aliases: {}", list(available))
+            }
+            Self::UnknownModel {
+                requested,
+                available,
+            } => format!(
+                "model '{requested}' is unknown or not enabled for auto-load; available aliases: {}",
+                list(available)
+            ),
+            Self::Conflict { message } => message.clone(),
+            Self::Timeout {
+                alias,
+                timeout_secs,
+            } => format!("timed out after {timeout_secs}s waiting for model '{alias}' to load"),
+            Self::LaunchFailed { alias, message } => {
+                format!("failed to load model '{alias}': {message}")
+            }
+        }
+    }
+}
+
+/// Callbacks implemented by the desktop app so the gateway can auto-load models on demand.
+pub trait ModelHost: Send + Sync {
+    /// Ensures the requested alias is ready to serve inference, blocking up to the host timeout.
+    fn ensure_chat_ready(&self, requested_model: &str) -> Result<ReadyTarget, AutoLoadError>;
+
+    /// Decides how `GET /v1/models` is answered for the current engine state.
+    fn models_view(&self) -> ModelsView;
+
+    /// Aliases currently usable by a client (running, loading, or auto-load enabled).
+    fn available_aliases(&self) -> Vec<String>;
+
+    /// Registers the start of a forwarded `/v1/chat/completions` request.
+    fn note_chat_started(&self);
+
+    /// Registers the completion of a `/v1/chat/completions` response.
+    ///
+    /// `success` is true only when the response was 2xx and reported positive prompt and
+    /// completion token counts.
+    fn note_chat_completed(&self, model_alias: Option<&str>, success: bool, unix_ms: u64);
+
+    /// Registers a request that failed before an upstream response stream was observed.
+    fn note_chat_aborted(&self);
+}
+
 /// Shared router state.
 #[derive(Clone)]
 struct AppState {
@@ -80,6 +221,7 @@ struct AppState {
     api_keys: Arc<RwLock<Vec<GatewayKeyEntry>>>,
     runtime_snapshot: Arc<RwLock<Option<GatewayRuntimeSnapshot>>>,
     telemetry: Arc<TelemetryStore>,
+    model_host: Option<Arc<dyn ModelHost>>,
 }
 
 /// Handle to a running gateway.
@@ -278,6 +420,27 @@ fn sanitize_model_name(name: &str) -> Option<String> {
     }
 }
 
+/// Rewrites the request's top-level `model` field to the canonical alias when needed.
+///
+/// Aliases match case-insensitively, but the engine advertises the canonical alias from its
+/// config, so forwarding the canonical spelling keeps the upstream model check satisfied.
+fn rewrite_chat_model_body(body: &bytes::Bytes, canonical_alias: &str) -> bytes::Bytes {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.clone();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return body.clone();
+    };
+    if object.get("model").and_then(serde_json::Value::as_str) == Some(canonical_alias) {
+        return body.clone();
+    }
+    object.insert(
+        "model".to_owned(),
+        serde_json::Value::String(canonical_alias.to_owned()),
+    );
+    serde_json::to_vec(&value).map_or_else(|_| body.clone(), bytes::Bytes::from)
+}
+
 /// Extracts the first advertised model ID from an OpenAI `/v1/models` JSON response body.
 fn first_model_id_from_list_body(bytes: &[u8]) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_slice(bytes).ok()?;
@@ -355,11 +518,117 @@ async fn health(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// Builds the minimal static `/v1/models` payload for idle/starting engine states.
+fn static_models_body(aliases: &[String]) -> String {
+    const MODELS_CREATED_UNIX_SECS: u64 = 1_767_225_600;
+    let data: Vec<serde_json::Value> = aliases
+        .iter()
+        .map(|alias| {
+            serde_json::json!({
+                "id": alias,
+                "object": "model",
+                "created": MODELS_CREATED_UNIX_SECS,
+                "owned_by": "basalt-ui",
+            })
+        })
+        .collect();
+    serde_json::json!({ "object": "list", "data": data }).to_string()
+}
+
+/// Proxies an engine's raw `/v1/models` body without rewriting it.
+async fn proxy_list_models(
+    state: &AppState,
+    port: u16,
+    hint_model: Option<String>,
+    remote_ip: Option<String>,
+    api_key_name: Option<String>,
+    started: Instant,
+) -> Response {
+    let url = format!("http://127.0.0.1:{port}/v1/models");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match client.get(url).send().await {
+        Ok(upstream) => {
+            let status = upstream.status();
+            let headers = copy_headers(upstream.headers());
+            let (body, resolved_model) = match upstream.bytes().await {
+                Ok(bytes) => {
+                    let real_model = first_model_id_from_list_body(&bytes);
+                    if let Some(ref id) = real_model
+                        && let Some(slot) = state.upstream.write().as_mut()
+                        && slot.port == port
+                    {
+                        slot.model_name.clone_from(id);
+                    }
+                    let model_for_log = real_model.or_else(|| hint_model.clone());
+                    (Body::from(bytes), model_for_log)
+                }
+                Err(error) => {
+                    let msg = format!("upstream body read failed: {error}");
+                    record_simple_request(
+                        state,
+                        "GET",
+                        "/v1/models",
+                        StatusCode::BAD_GATEWAY,
+                        false,
+                        remote_ip,
+                        api_key_name,
+                        hint_model,
+                        None,
+                        Some(msg.clone()),
+                        started,
+                    );
+                    return json_error(StatusCode::BAD_GATEWAY, &msg, "upstream_error");
+                }
+            };
+            record_simple_request(
+                state,
+                "GET",
+                "/v1/models",
+                status,
+                false,
+                remote_ip,
+                api_key_name,
+                resolved_model,
+                None,
+                None,
+                started,
+            );
+            let mut builder = axum::http::Response::builder().status(status);
+            for (name, value) in &headers {
+                builder = builder.header(name, value);
+            }
+            builder.body(body).unwrap_or_else(|_| {
+                json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "header build failed",
+                    "upstream_error",
+                )
+            })
+        }
+        Err(error) => {
+            let msg = format!("upstream unreachable: {error}");
+            record_simple_request(
+                state,
+                "GET",
+                "/v1/models",
+                StatusCode::BAD_GATEWAY,
+                false,
+                remote_ip,
+                api_key_name,
+                hint_model,
+                None,
+                Some(msg.clone()),
+                started,
+            );
+            json_error(StatusCode::BAD_GATEWAY, &msg, "upstream_error")
+        }
+    }
+}
+
 /// `GET /v1/models`
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles auth, upstream proxying, and telemetry recording for /v1/models"
-)]
 async fn list_models(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -387,6 +656,42 @@ async fn list_models(
         }
     };
 
+    if let Some(host) = state.model_host.clone() {
+        match host.models_view() {
+            ModelsView::PassThrough { port } => {
+                let hint = host
+                    .available_aliases()
+                    .into_iter()
+                    .next()
+                    .and_then(|alias| sanitize_model_name(&alias));
+                return proxy_list_models(&state, port, hint, remote_ip, api_key_name, started)
+                    .await;
+            }
+            ModelsView::Static { aliases } => {
+                let body = static_models_body(&aliases);
+                record_simple_request(
+                    &state,
+                    "GET",
+                    "/v1/models",
+                    StatusCode::OK,
+                    false,
+                    remote_ip,
+                    api_key_name,
+                    aliases.first().cloned(),
+                    None,
+                    None,
+                    started,
+                );
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    Body::from(body),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let Some(target) = state.upstream.read().clone() else {
         record_simple_request(
             &state,
@@ -409,88 +714,15 @@ async fn list_models(
             .into_response();
     };
 
-    let url = format!("http://127.0.0.1:{}/v1/models", target.port);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    match client.get(url).send().await {
-        Ok(upstream) => {
-            let status = upstream.status();
-            let headers = copy_headers(upstream.headers());
-            let (body, resolved_model) = match upstream.bytes().await {
-                Ok(bytes) => {
-                    let real_model = first_model_id_from_list_body(&bytes);
-                    if let Some(ref id) = real_model
-                        && let Some(slot) = state.upstream.write().as_mut()
-                    {
-                        slot.model_name.clone_from(id);
-                    }
-                    let model_for_log =
-                        real_model.or_else(|| sanitize_model_name(&target.model_name));
-                    (Body::from(bytes), model_for_log)
-                }
-                Err(error) => {
-                    let msg = format!("upstream body read failed: {error}");
-                    record_simple_request(
-                        &state,
-                        "GET",
-                        "/v1/models",
-                        StatusCode::BAD_GATEWAY,
-                        false,
-                        remote_ip,
-                        api_key_name,
-                        sanitize_model_name(&target.model_name),
-                        None,
-                        Some(msg.clone()),
-                        started,
-                    );
-                    return json_error(StatusCode::BAD_GATEWAY, &msg, "upstream_error");
-                }
-            };
-            record_simple_request(
-                &state,
-                "GET",
-                "/v1/models",
-                status,
-                false,
-                remote_ip,
-                api_key_name,
-                resolved_model,
-                None,
-                None,
-                started,
-            );
-            let mut builder = axum::http::Response::builder().status(status);
-            for (name, value) in &headers {
-                builder = builder.header(name, value);
-            }
-            builder.body(body).unwrap_or_else(|_| {
-                json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "header build failed",
-                    "upstream_error",
-                )
-            })
-        }
-        Err(error) => {
-            let msg = format!("upstream unreachable: {error}");
-            record_simple_request(
-                &state,
-                "GET",
-                "/v1/models",
-                StatusCode::BAD_GATEWAY,
-                false,
-                remote_ip,
-                api_key_name,
-                sanitize_model_name(&target.model_name),
-                None,
-                Some(msg.clone()),
-                started,
-            );
-            json_error(StatusCode::BAD_GATEWAY, &msg, "upstream_error")
-        }
-    }
+    proxy_list_models(
+        &state,
+        target.port,
+        sanitize_model_name(&target.model_name),
+        remote_ip,
+        api_key_name,
+        started,
+    )
+    .await
 }
 
 /// `POST /v1/chat/completions`
@@ -548,31 +780,98 @@ async fn chat_completions(
     };
     let meta = parse_chat_request_meta(&body_bytes);
 
-    let Some(target) = state.upstream.read().clone() else {
-        record_simple_request(
-            &state,
-            "POST",
-            "/v1/chat/completions",
-            StatusCode::SERVICE_UNAVAILABLE,
-            meta.stream,
-            remote_ip,
-            api_key_name,
-            meta.model,
-            meta.request_params,
-            Some("Basalt engine is not running".to_owned()),
-            started,
-        );
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Basalt engine is not running",
-            "service_unavailable",
-        );
+    let (target, effective_model, host) = if let Some(host) = state.model_host.clone() {
+        let requested = meta.model.clone().unwrap_or_default();
+        if requested.is_empty() {
+            let error = AutoLoadError::ModelRequired {
+                available: host.available_aliases(),
+            };
+            let status = error.status();
+            let msg = error.message();
+            record_simple_request(
+                &state,
+                "POST",
+                "/v1/chat/completions",
+                status,
+                meta.stream,
+                remote_ip,
+                api_key_name,
+                meta.model.clone(),
+                meta.request_params.clone(),
+                Some(msg.clone()),
+                started,
+            );
+            return json_error(status, &msg, error.kind());
+        }
+        let waiter = Arc::clone(&host);
+        let wait_model = requested.clone();
+        let ready = match tokio::task::spawn_blocking(move || waiter.ensure_chat_ready(&wait_model))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(AutoLoadError::LaunchFailed {
+                alias: requested.clone(),
+                message: format!("auto-load worker failed: {error}"),
+            }),
+        };
+        match ready {
+            Ok(ready) => {
+                let target = UpstreamTarget {
+                    port: ready.port,
+                    model_name: ready.model_name.clone(),
+                };
+                *state.upstream.write() = Some(target.clone());
+                (target, Some(ready.model_name), Some(host))
+            }
+            Err(error) => {
+                let status = error.status();
+                let msg = error.message();
+                record_simple_request(
+                    &state,
+                    "POST",
+                    "/v1/chat/completions",
+                    status,
+                    meta.stream,
+                    remote_ip,
+                    api_key_name,
+                    Some(requested),
+                    meta.request_params.clone(),
+                    Some(msg.clone()),
+                    started,
+                );
+                return json_error(status, &msg, error.kind());
+            }
+        }
+    } else {
+        let Some(target) = state.upstream.read().clone() else {
+            record_simple_request(
+                &state,
+                "POST",
+                "/v1/chat/completions",
+                StatusCode::SERVICE_UNAVAILABLE,
+                meta.stream,
+                remote_ip,
+                api_key_name,
+                meta.model.clone(),
+                meta.request_params.clone(),
+                Some("Basalt engine is not running".to_owned()),
+                started,
+            );
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Basalt engine is not running",
+                "service_unavailable",
+            );
+        };
+        let effective_model = meta
+            .model
+            .clone()
+            .or_else(|| sanitize_model_name(&target.model_name));
+        (target, effective_model, None)
     };
-
-    let effective_model = meta
-        .model
-        .clone()
-        .or_else(|| sanitize_model_name(&target.model_name));
+    if let Some(host) = &host {
+        host.note_chat_started();
+    }
     let req_id = state.telemetry.alloc_id();
     state.telemetry.begin_in_flight(InFlightRequest {
         id: req_id,
@@ -589,6 +888,11 @@ async fn chat_completions(
     });
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", target.port);
+    let forward_body = if host.is_some() {
+        rewrite_chat_model_body(&body_bytes, &target.model_name)
+    } else {
+        body_bytes
+    };
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -596,13 +900,16 @@ async fn chat_completions(
     let upstream = match client
         .post(&url)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(body_bytes)
+        .body(forward_body)
         .send()
         .await
     {
         Ok(response) => response,
         Err(error) => {
             state.telemetry.end_in_flight(req_id);
+            if let Some(host) = &host {
+                host.note_chat_aborted();
+            }
             let msg = format!("upstream unreachable: {error}");
             record_simple_request(
                 &state,
@@ -636,6 +943,7 @@ async fn chat_completions(
         meta.request_params,
         state.runtime_snapshot.read().clone(),
         started,
+        host,
     )));
     let stream = upstream.bytes_stream().map(move |chunk| match chunk {
         Ok(bytes) => {
@@ -701,6 +1009,22 @@ pub fn start_gateway_on(
     bind_port: u16,
     api_keys: Vec<String>,
 ) -> Result<GatewayHandle, GatewayError> {
+    start_gateway_on_with_host(host, bind_port, api_keys, None)
+}
+
+/// Bind \`host:port\` with an optional desktop-side model host for auto-loading and
+/// state-aware \`/v1/models\` responses.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::Bind`] when the listener cannot be bound, or
+/// [`GatewayError::Runtime`] when the background thread cannot be spawned.
+pub fn start_gateway_on_with_host(
+    host: &str,
+    bind_port: u16,
+    api_keys: Vec<String>,
+    model_host: Option<Arc<dyn ModelHost>>,
+) -> Result<GatewayHandle, GatewayError> {
     let listener = TcpListener::bind((host, bind_port))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
@@ -725,6 +1049,7 @@ pub fn start_gateway_on(
         api_keys: Arc::clone(&keys),
         runtime_snapshot: Arc::clone(&runtime_snapshot),
         telemetry: Arc::clone(&telemetry),
+        model_host,
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -1049,5 +1374,213 @@ mod tests {
         // Listener should be released once the handle is dropped.
         let rebind = TcpListener::bind(("127.0.0.1", port));
         assert!(rebind.is_ok());
+    }
+
+    #[derive(Clone, Default)]
+    struct MockHostState {
+        view: Option<ModelsView>,
+        aliases: Vec<String>,
+        ensure_result: Option<Result<ReadyTarget, AutoLoadError>>,
+        started: u32,
+        aborted: u32,
+        completed: Vec<(Option<String>, bool)>,
+    }
+
+    #[derive(Clone)]
+    struct MockHost {
+        state: Arc<Mutex<MockHostState>>,
+    }
+
+    impl MockHost {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockHostState::default())),
+            }
+        }
+
+        fn set_view(&self, view: ModelsView, aliases: Vec<String>) {
+            let mut state = self.state.lock();
+            state.view = Some(view);
+            state.aliases = aliases;
+        }
+
+        fn set_ensure(&self, result: Result<ReadyTarget, AutoLoadError>) {
+            self.state.lock().ensure_result = Some(result);
+        }
+    }
+
+    impl ModelHost for MockHost {
+        fn ensure_chat_ready(&self, _requested_model: &str) -> Result<ReadyTarget, AutoLoadError> {
+            self.state.lock().ensure_result.clone().unwrap_or_else(|| {
+                Err(AutoLoadError::Conflict {
+                    message: "no mock ensure result".to_owned(),
+                })
+            })
+        }
+
+        fn models_view(&self) -> ModelsView {
+            self.state
+                .lock()
+                .view
+                .clone()
+                .unwrap_or_else(|| ModelsView::Static {
+                    aliases: self.state.lock().aliases.clone(),
+                })
+        }
+
+        fn available_aliases(&self) -> Vec<String> {
+            self.state.lock().aliases.clone()
+        }
+
+        fn note_chat_started(&self) {
+            self.state.lock().started += 1;
+        }
+
+        fn note_chat_completed(&self, model_alias: Option<&str>, success: bool, _unix_ms: u64) {
+            self.state
+                .lock()
+                .completed
+                .push((model_alias.map(str::to_owned), success));
+        }
+
+        fn note_chat_aborted(&self) {
+            self.state.lock().aborted += 1;
+        }
+    }
+
+    async fn spawn_capture_mock() -> (
+        u16,
+        Arc<Mutex<Option<Vec<u8>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        async fn chat_capture(
+            axum::extract::State(sink): axum::extract::State<Arc<Mutex<Option<Vec<u8>>>>>,
+            body: axum::body::Bytes,
+        ) -> Response {
+            *sink.lock() = Some(body.to_vec());
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from(
+                    r#"{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+                ),
+            )
+                .into_response()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("capture mock bind");
+        let port = listener.local_addr().expect("capture mock addr").port();
+        let sink: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat_capture))
+            .with_state(Arc::clone(&sink));
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("capture mock serve");
+        });
+        (port, sink, handle)
+    }
+
+    #[tokio::test]
+    async fn model_host_drives_models_errors_canonical_rewrite_and_success_callback() {
+        let (mock_port, sink, mock) = spawn_capture_mock().await;
+        let host = MockHost::new();
+        host.set_view(
+            ModelsView::Static {
+                aliases: vec!["qwen4".to_owned(), "llama3".to_owned()],
+            },
+            vec!["qwen4".to_owned()],
+        );
+        let host_for_gateway: Arc<dyn ModelHost> = Arc::new(host.clone());
+        let mut gateway =
+            start_gateway_on_with_host("127.0.0.1", 0, Vec::new(), Some(host_for_gateway))
+                .expect("gateway");
+        let port = gateway.port();
+
+        // Idle /v1/models returns only enabled aliases in the minimal OpenAI shape.
+        let models = send_raw(
+            port,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(models.starts_with("HTTP/1.1 200"), "{models}");
+        assert!(models.contains(r#""id":"qwen4""#), "{models}");
+        assert!(models.contains(r#""id":"llama3""#), "{models}");
+        assert!(models.contains(r#""owned_by":"basalt-ui""#), "{models}");
+        assert!(!models.contains("x_basalt"), "{models}");
+        assert!(!models.contains("context_length"), "{models}");
+        assert!(!models.contains("model_path"), "{models}");
+
+        // Missing model is a 400 that lists available aliases.
+        let missing = send_raw(
+            port,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 400"), "{missing}");
+        assert!(missing.contains("available aliases: qwen4"), "{missing}");
+
+        // Unknown model is a 400 with the available alias list too.
+        host.set_ensure(Err(AutoLoadError::UnknownModel {
+            requested: "gpt-4o".to_owned(),
+            available: vec!["qwen4".to_owned()],
+        }));
+        let unknown_body = r#"{"model":"gpt-4o","messages":[]}"#;
+        let unknown_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            unknown_body.len(),
+            unknown_body
+        );
+        let unknown = send_raw(port, &unknown_req).await;
+        assert!(unknown.starts_with("HTTP/1.1 400"), "{unknown}");
+        assert!(unknown.contains("available aliases: qwen4"), "{unknown}");
+
+        // Host conflict maps to 409 with explicit error type.
+        host.set_ensure(Err(AutoLoadError::Conflict {
+            message: "model 'other' is currently loading".to_owned(),
+        }));
+        let conflict = send_raw(port, &unknown_req).await;
+        assert!(conflict.starts_with("HTTP/1.1 409"), "{conflict}");
+        assert!(conflict.contains("model_conflict"), "{conflict}");
+        assert!(conflict.contains("currently loading"), "{conflict}");
+
+        // Auto-load success: request alias matches case-insensitively, body model is rewritten to
+        // the canonical alias, and the success callback sees both token counts.
+        host.set_ensure(Ok(ReadyTarget {
+            port: mock_port,
+            model_name: "Qwen4".to_owned(),
+        }));
+        let chat_body = r#"{"model":"QWEN4","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            chat_body.len(),
+            chat_body
+        );
+        let chat = send_raw(port, &chat_req).await;
+        assert!(chat.starts_with("HTTP/1.1 200"), "{chat}");
+        let captured: serde_json::Value =
+            serde_json::from_slice(sink.lock().as_deref().expect("captured body"))
+                .expect("captured JSON");
+        assert_eq!(captured["model"], "Qwen4");
+        assert_eq!(gateway.summary().total_requests, 5);
+
+        // Give the body stream a moment to drop and commit its observer callback.
+        for _ in 0..40 {
+            if !host.state.lock().completed.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let state = host.state.lock();
+            assert_eq!(state.started, 1);
+            assert_eq!(state.aborted, 0);
+            assert_eq!(state.completed, vec![(Some("Qwen4".to_owned()), true)]);
+        }
+
+        gateway.shutdown();
+        mock.abort();
     }
 }

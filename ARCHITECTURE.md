@@ -14,9 +14,9 @@ Dependencies strictly flow **downward** in this table. Nothing depends on `basal
 | `basalt-platform` | OS-specific integration behind neutral types: portable-first `profile/` & `data/` directory resolution (with OS read-only fallback), Job Objects (no zombie engine processes), NVML/GPU & hardware telemetry probing, system tray & login-startup registration, native picker dialogs, local network interface enumeration & LAN-aware endpoint URLs, wall-clock formatting | `basalt-core` |
 | `basalt-ui` | GPUI design system: `theme` tokens, reusable `RenderOnce` components, Argus-style telemetry widgets (`metrics`), editable text fields (`text_input`) | `basalt-core` |
 | `basalt-engines` | Pure-describer `Engine` contract + **Basalt** first-class adapter + process supervisor, health polling, log tailing; `basalt_config.json` v2 generation, quote-aware custom launch arguments, Python venv/dependency installer (uv-first), CLI toolchain detection & streaming downloader, Basalt release updater (gh CLI preferred, HTTPS fallback), Basalt UI self-updater (GitHub Releases check with timeouts, mirror-aware staged download, SHA-256 verification); extensible to `llama.cpp` etc. later | `basalt-core`, `basalt-platform` |
-| `basalt-gateway` | Local HTTP API server on `127.0.0.1:15554` (default): OpenAI Chat compatible `/v1/models` and `/v1/chat/completions` (streaming SSE), `/health` probe, Bearer API-key auth & per-request telemetry with JSON export; plus a background HTTP client (model discovery, streaming chat, image attachments) used by the built-in chat | `basalt-core`, `basalt-engines` |
+| `basalt-gateway` | Local HTTP API server on `127.0.0.1:15554` (default): OpenAI Chat compatible `/v1/models` and `/v1/chat/completions` (streaming SSE), `/health` probe, Bearer API-key auth & per-request telemetry with JSON export; optional `ModelHost` callbacks for on-demand alias auto-load, success/activity tracking, and state-aware minimal `/v1/models`; plus a background HTTP client (model discovery, streaming chat, image attachments) used by the built-in chat | `basalt-core`, `basalt-engines` |
 | `basalt-hub` | HF Mirror (default) / Hugging Face / ModelScope model search, header-only VRAM pre-check, resumable SHA-256-verified downloads, persistent download manager with external-drop detection | `basalt-core` |
-| `basalt-app` | Desktop application shell: GPUI windows, sidebar navigation, view state, background task coordination, binary entrypoint; built-in chat, gateway monitor, model hub, Basalt config editor & settings views (including app self-update and About) | all of the above |
+| `basalt-app` | Desktop application shell: GPUI windows, sidebar navigation, view state, background task coordination, binary entrypoint; built-in chat, gateway monitor, model hub, Basalt config editor & settings views (including API models aliases/auto-load defaults/idle auto-unload and the API models help panel, app self-update and About) | all of the above |
 
 `basalt-app` is structured as a library (`basalt_app`) plus a thin `main.rs` calling `basalt_app::run()`, so integration tests can exercise application logic directly.
 
@@ -34,7 +34,7 @@ A single `Supervisor` owns the child process (inside a Windows Job Object so clo
 ### Per-Model Launch Profiles & Portable Directory Layout
 - Release archives contain only program binaries/docs—never `profile/` or `data/`—so extracting a new version over an existing folder preserves user state automatically.
 - Portable root resolution: `BASALT_UI_HOME` env override → writable `<exe_dir>` (default) → `%LOCALAPPDATA%\BasaltUI` fallback if read-only.
-- `<root>/profile/`: cross-version user configuration (`settings.json`, `presets.json`, `downloads.json`, `params/<model_id>.launch.json`, and user-edited `configs/`, never modifying the model folder itself).
+- `<root>/profile/`: cross-version user configuration (`settings.json`, `presets.json`, `downloads.json`, `params/<model_id>.launch.json`, `models.json` hash index, `api_models.json` aliases/auto-load defaults/idle timeout, and user-edited `configs/`, never modifying the model folder itself).
 - `<root>/data/`: mutable runtime assets (`engines/`, `models/`, `logs/`, `tools/` with optional helpers `uv.exe` & `hfd.sh`, plus `runtime.json` engine-lease handoff).
 - `.launch.json` profiles are versioned (`schemaVersion: 1`), `deny_unknown_fields`, and validated on load. Omitted fields fall back to hardware-aware defaults; explicit user values always win.
 
@@ -44,6 +44,10 @@ A single `Supervisor` owns the child process (inside a Windows Job Object so clo
 - Clients (Cherry Studio, Chatbox, Open WebUI, IDE plugins) configure one stable URL (`http://127.0.0.1:15554/v1`) regardless of model switches.
 - Optional Bearer API-key auth: named keys are managed in Settings; when enabled, requests without a valid key are rejected.
 - Every request is recorded as reproducible telemetry (endpoint snapshot, token counts, TTFT / decode speed) and exported as JSON for the built-in monitor page.
+- API model aliases are shared labels keyed by model content hash (`profile/models.json` + `profile/api_models.json`); each alias has at most one auto-load default model, and `models[0].alias` in config JSON stays bidirectionally synced with the panel/workbench and external file edits.
+- `POST /v1/chat/completions` requires an exact alias (case-insensitive only) and only auto-loads when the engine is idle or failed, using the model's current default config (`.launch.json` → default preset/config path → generated default) regenerated for the current gateway port. Loads are single-flight with a 180 s wait cap; different aliases while loading/ready return explicit conflicts instead of hot-switching.
+- `GET /v1/models` is state-aware and minimal: Ready passes through the engine's raw Basalt response; Idle/Failed lists only aliases with an auto-load default; Starting lists only the loading model. No custom `x_basalt` fields are injected.
+- Only `/v1/chat/completions` completions count as activity. Idle auto-unload defaults to 30 minutes (Off / 5 / 15 / 30 / 60) and stops the engine only when there are no in-flight requests; successful requests (2xx with positive prompt and completion tokens) update only the displayed last-success timestamp.
 
 ### Threading & Responsiveness
 - **GPUI foreground**: rendering and user input only.

@@ -4,6 +4,7 @@
 //! verbatim across saves.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use basalt_engines::basalt_config::EditableBasaltConfig;
 use basalt_platform::dialog::open_in_default_editor;
@@ -16,6 +17,7 @@ use gpui::{
     AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
     div,
 };
+use parking_lot::Mutex;
 
 /// Active view inside [`ConfigEditorPane`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +74,7 @@ pub(crate) struct ConfigEditorPane {
     min_p_input: Entity<TextInput>,
     rep_penalty_input: Entity<TextInput>,
     json_patch_input: Entity<TextInput>,
+    alias_events: Arc<Mutex<Vec<crate::api_models::ConfigAliasChange>>>,
     notice: Option<String>,
     closed: bool,
 }
@@ -82,7 +85,10 @@ impl ConfigEditorPane {
         clippy::similar_names,
         reason = "top_p and top_k are standard LLM sampling parameter names"
     )]
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        alias_events: Arc<Mutex<Vec<crate::api_models::ConfigAliasChange>>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mk = |id: &'static str, placeholder: String, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(id, String::new(), placeholder, cx))
         };
@@ -138,8 +144,23 @@ impl ConfigEditorPane {
             min_p_input,
             rep_penalty_input,
             json_patch_input,
+            alias_events,
             notice: None,
             closed: true,
+        }
+    }
+
+    /// Updates the alias shown by the editor when the shared alias store changes elsewhere.
+    pub(crate) fn sync_external_alias(&mut self, path: &Path, alias: &str, cx: &mut Context<Self>) {
+        if self.closed || self.path.as_deref() != Some(path) {
+            return;
+        }
+        if self.config.alias != alias {
+            alias.clone_into(&mut self.config.alias);
+            self.alias_input.update(cx, |input, cx| {
+                input.set_text(alias.to_owned(), cx);
+            });
+            cx.notify();
         }
     }
 
@@ -263,6 +284,12 @@ impl ConfigEditorPane {
         }
         match self.config.save_to_path(&path) {
             Ok(()) => {
+                self.alias_events
+                    .lock()
+                    .push(crate::api_models::ConfigAliasChange {
+                        config_path: path.clone(),
+                        alias: self.config.alias.clone(),
+                    });
                 self.notice = Some(format!(
                     "{} {}",
                     rust_i18n::t!("config_editor.saved_notice"),
@@ -300,6 +327,12 @@ impl ConfigEditorPane {
             Ok(cfg) => {
                 self.config = cfg;
                 self.sync_inputs_from_config(cx);
+                self.alias_events
+                    .lock()
+                    .push(crate::api_models::ConfigAliasChange {
+                        config_path: path.clone(),
+                        alias: self.config.alias.clone(),
+                    });
                 self.notice = Some(rust_i18n::t!("config_editor.reloaded_notice").into_owned());
             }
             Err(err) => {

@@ -423,6 +423,8 @@ pub(crate) struct ResponseTelemetryObserver {
     remote_ip: Option<String>,
     api_key_name: Option<String>,
     model: Option<String>,
+    completion_alias: Option<String>,
+    host: Option<Arc<dyn crate::ModelHost>>,
     request_params: Option<Value>,
     runtime_snapshot: Option<GatewayRuntimeSnapshot>,
     ttft_ms: Option<u64>,
@@ -457,6 +459,7 @@ impl ResponseTelemetryObserver {
         request_params: Option<Value>,
         runtime_snapshot: Option<GatewayRuntimeSnapshot>,
         started: Instant,
+        host: Option<Arc<dyn crate::ModelHost>>,
     ) -> Self {
         Self {
             store,
@@ -469,7 +472,9 @@ impl ResponseTelemetryObserver {
             stream,
             remote_ip,
             api_key_name,
+            completion_alias: model.clone(),
             model,
+            host,
             request_params,
             runtime_snapshot,
             ttft_ms: None,
@@ -603,6 +608,10 @@ impl ResponseTelemetryObserver {
             }
         }
 
+        let is_chat = self.path == "/v1/chat/completions";
+        let success = (200..300).contains(&self.status)
+            && self.prompt_tokens > 0
+            && self.completion_tokens > 0;
         let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let completion_tokens = if self.completion_tokens > 0 {
             self.completion_tokens
@@ -647,6 +656,9 @@ impl ResponseTelemetryObserver {
             error: self.error.take(),
             runtime_snapshot: self.runtime_snapshot.take(),
         });
+        if is_chat && let Some(host) = self.host.take() {
+            host.note_chat_completed(self.completion_alias.as_deref(), success, now_unix_ms());
+        }
     }
 }
 
@@ -721,6 +733,7 @@ mod tests {
             Some(serde_json::json!({"temperature": 0.7})),
             Some(snapshot.clone()),
             Instant::now(),
+            None,
         );
         obs.observe_chunk(
             b"data: {\"model\":\"qwen4\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\

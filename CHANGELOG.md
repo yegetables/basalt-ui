@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- API models for the local OpenAI-compatible gateway: shared aliases keyed by model content hash (`profile/models.json` + `profile/api_models.json`), panel/workbench alias editing bidirectionally synced with config JSON (`models[0].alias`) and external edits, and per-alias single auto-load defaults.
+- On-demand model auto-loading for `/v1/chat/completions`: exact case-insensitive alias matching (unknown/missing aliases return 400 with available aliases), single-flight loading with a 180 s wait cap, explicit conflict errors instead of hot-switching while another model is loading/running, and `last_success` tracking only when a request is 2xx with positive prompt and completion tokens.
+- State-aware minimal `/v1/models`: raw Basalt pass-through while Ready, only auto-load-enabled aliases while Idle/Failed, and only the loading model while Starting; no custom `x_basalt` fields.
+- Idle auto-unload watchdog defaulting to 30 minutes (Off / 5 / 15 / 30 / 60) driven only by completed `/v1/chat/completions` activity and never firing while requests are in flight.
+- Settings → API Models panel and Workbench alias quick-edit, plus an API Models help panel (Workbench header + Settings) showing the live `/v1/models` response and each alias's model file, launch config, and default versus actual running model.
+
 ### Fixed
 
 - Manual "Check for updates" no longer starts a download automatically; only the scheduled daily automatic check installs automatically when the auto-download toggle is enabled.

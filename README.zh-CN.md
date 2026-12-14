@@ -20,7 +20,7 @@
 
 - **原生流畅、永不卡顿**：纯 Rust + GPUI 桌面界面，参考 [Arke](https://github.com/Koimsurai/Arke) 的原生桌面设计体系；磁盘 I/O、下载、硬件检测与推理进程管理全部在后台执行。
 - **Basalt 优先，预留多引擎扩展**：深度适配 `.basalt` 原生模型包、KV 缓存调优（`fp16` / `int8` / `nvfp4`）、MTP、视觉开关与每模型 `.launch.json` 配置，同时通过纯描述式 `Engine` 契约为后续接入 `llama.cpp` 等引擎留好接口。
-- **固定本机 OpenAI Chat 网关**：默认提供 `http://127.0.0.1:15554/v1`（`/v1/models` 与流式 `/v1/chat/completions`），Cherry Studio、Chatbox、Open WebUI、编辑器插件填一次地址即可通用，切换模型不用改端口。
+- **固定本机 OpenAI Chat 网关**：默认提供 `http://127.0.0.1:15554/v1`（`/v1/models` 与流式 `/v1/chat/completions`），Cherry Studio、Chatbox、Open WebUI、编辑器插件填一次地址即可通用，切换模型不用改端口。面板/工作台别名与配置 JSON 双向同步，空闲时请求已启用的别名会自动加载其默认模型，空闲 30 分钟（可配置）后自动卸载，`/v1/models` 按引擎状态保持最小集合。
 - **解压即用的绿色便携包**：自动识别显卡与显存、下载前估算能否运行；更新只需将新版压缩包解压覆盖到同一目录，`profile/`（跨版本用户配置）与 `data/`（引擎、模型、日志）自动保留并生效。
 - **模型中心与下载管理**：HF Mirror（默认）/ Hugging Face / ModelScope 检索，支持仓库 ID / URL 直达、README 预览与多文件勾选；持久化下载管理支持暂停/续传/取消、外部下载器投喂与入库前 SHA-256 校验。
 - **实时监控与引擎维护**：Argus 风格硬件遥测条 + 网关监控页（请求 KPI、Token 与解码速度图表、可复现 JSON 导出、客户端接入指引）；一键更新 Basalt 引擎并无缝重启，支持系统托盘与开机登录启动。

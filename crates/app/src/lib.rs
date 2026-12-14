@@ -45,7 +45,8 @@ use basalt_engines::updater::{
 };
 use basalt_gateway::client::spawn_fetch_models;
 use basalt_gateway::{
-    GatewayHandle, GatewayKeyEntry, GatewayRuntimeSnapshot, UpstreamTarget, start_gateway_on,
+    GatewayHandle, GatewayKeyEntry, GatewayRuntimeSnapshot, UpstreamTarget,
+    start_gateway_on_with_host,
 };
 use basalt_platform::dialog::{
     open_url_in_browser, resolve_basalt_exe_in_dir, reveal_in_file_manager, spawn_pick_config_file,
@@ -60,10 +61,13 @@ use basalt_platform::tray::{
     set_main_windows_visible, spawn_tray,
 };
 
+mod api_models;
 mod chat;
 mod config_editor;
 mod hub;
+mod lifecycle;
 mod monitor;
+use api_models::ConfigAliasChange;
 use basalt_ui::components::{
     Button, ButtonSize, ButtonVariant, Card, NavItem, SegmentOption, segmented_track,
 };
@@ -78,6 +82,7 @@ use gpui::{
     Window, WindowBounds, WindowOptions, div,
 };
 use hub::HubPane;
+use lifecycle::ApiRuntime;
 use monitor::MonitorState;
 use parking_lot::Mutex;
 
@@ -154,6 +159,15 @@ enum PresetNaming {
     Rename { target: String },
 }
 
+/// Which model row the shared API alias inline editor is currently editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ApiAliasEditTarget {
+    /// The currently selected model on the Workbench.
+    Workbench { hash: String },
+    /// A model row in the Settings API models panel.
+    Model { hash: String },
+}
+
 #[derive(Clone, Default)]
 struct LiveTelemetry {
     hardware: HardwareSnapshot,
@@ -183,6 +197,13 @@ pub struct BasaltShell {
     confirm_delete_preset: Option<String>,
     pending_config_file: Arc<Mutex<Option<PathBuf>>>,
     config_editor: Entity<ConfigEditorPane>,
+    config_editor_alias_events: Arc<Mutex<Vec<ConfigAliasChange>>>,
+    api_runtime: ApiRuntime,
+    api_alias_input: Entity<TextInput>,
+    api_alias_edit: Option<ApiAliasEditTarget>,
+    api_help_open: bool,
+    api_notice: Option<String>,
+    last_api_generation: u64,
     supervisor: Supervisor,
     handoff_exit: Arc<AtomicBool>,
     close_to_tray_flag: Arc<AtomicBool>,
@@ -294,6 +315,7 @@ impl BasaltShell {
         tray_actions: Arc<Mutex<Vec<TrayAction>>>,
         tray_handle: Option<TrayHandle>,
         gateway: Option<GatewayHandle>,
+        api_runtime: ApiRuntime,
         cx: &mut Context<Self>,
     ) -> Self {
         apply_visual_settings(&settings);
@@ -404,7 +426,18 @@ impl BasaltShell {
                 cx,
             )
         });
-        let config_editor = cx.new(ConfigEditorPane::new);
+        let config_editor_alias_events: Arc<Mutex<Vec<ConfigAliasChange>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let config_editor =
+            cx.new(|cx| ConfigEditorPane::new(Arc::clone(&config_editor_alias_events), cx));
+        let api_alias_input = cx.new(|cx| {
+            TextInput::new(
+                "input-api-alias",
+                "",
+                rust_i18n::t!("api_models.alias_placeholder").into_owned(),
+                cx,
+            )
+        });
         let pending_config_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
 
         let telemetry = Arc::new(Mutex::new(LiveTelemetry::default()));
@@ -473,6 +506,13 @@ impl BasaltShell {
             confirm_delete_preset: None,
             pending_config_file,
             config_editor,
+            config_editor_alias_events,
+            api_runtime,
+            api_alias_input,
+            api_alias_edit: None,
+            api_help_open: false,
+            api_notice: None,
+            last_api_generation: 0,
             supervisor,
             handoff_exit,
             close_to_tray_flag,
@@ -577,12 +617,60 @@ impl BasaltShell {
                     .update(cx, |shell, cx| {
                         let mut dirty = false;
 
+                        let exe_ctx = shell.effective_basalt_exe_path(cx);
+                        shell.api_runtime.update_context(
+                            exe_ctx,
+                            shell.presets.clone(),
+                            shell.settings.gateway_port,
+                        );
+                        shell
+                            .api_runtime
+                            .set_active_config(shell.effective_config_path());
+
+                        let editor_alias_events =
+                            std::mem::take(&mut *shell.config_editor_alias_events.lock());
+                        for event in editor_alias_events {
+                            shell.api_runtime.apply_config_alias_event(
+                                &event.config_path,
+                                &event.alias,
+                                None,
+                            );
+                            dirty = true;
+                        }
+                        let runtime_alias_events = shell.api_runtime.take_alias_events();
+                        for event in runtime_alias_events {
+                            let path = event.config_path;
+                            let alias = event.alias;
+                            shell.config_editor.update(cx, |editor, cx| {
+                                editor.sync_external_alias(&path, &alias, cx);
+                            });
+                        }
+                        let api_gen = shell.api_runtime.generation();
+                        if api_gen != shell.last_api_generation {
+                            shell.last_api_generation = api_gen;
+                            dirty = true;
+                        }
+
                         if shell.preset_naming.is_some()
                             && shell
                                 .preset_name_input
                                 .update(cx, |input, _| input.take_submitted())
                         {
                             shell.submit_preset_naming(cx);
+                            dirty = true;
+                        }
+
+                        if shell.api_alias_edit.is_some()
+                            && shell
+                                .api_alias_input
+                                .update(cx, |input, _| input.take_submitted())
+                            && let Some(target) = shell.api_alias_edit.clone()
+                        {
+                            let hash = match target {
+                                ApiAliasEditTarget::Workbench { hash }
+                                | ApiAliasEditTarget::Model { hash } => hash,
+                            };
+                            shell.save_api_alias(&hash, cx);
                             dirty = true;
                         }
 
@@ -665,9 +753,17 @@ impl BasaltShell {
                             dirty = true;
                         }
 
-                        let (telemetry_gen, discovered_exe) = {
+                        let (telemetry_gen, discovered_exe, scanned_model_paths) = {
                             let guard = shell.telemetry.lock();
-                            (guard.generation, guard.discovered_exe.clone())
+                            (
+                                guard.generation,
+                                guard.discovered_exe.clone(),
+                                guard
+                                    .models
+                                    .iter()
+                                    .map(|m| m.path.clone())
+                                    .collect::<Vec<_>>(),
+                            )
                         };
                         let status = shell.supervisor.status();
                         let log_count = shell.supervisor.logs().len();
@@ -680,6 +776,7 @@ impl BasaltShell {
 
                         if telemetry_gen != shell.last_telemetry_gen {
                             shell.last_telemetry_gen = telemetry_gen;
+                            shell.api_runtime.enqueue_index(scanned_model_paths);
                             // Auto-fill discovered basalt.exe only when the user field is still empty.
                             if shell.exe_input.read(cx).text().trim().is_empty()
                                 && let Some(build) = discovered_exe
@@ -1522,6 +1619,10 @@ impl BasaltShell {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "manual launch syncs the panel alias and registers lifecycle state"
+    )]
     fn start_engine(&mut self, cx: &mut Context<Self>) {
         let exe_text = self.exe_input.read(cx).text().trim().to_owned();
         let args_text = self.args_input.read(cx).text().trim().to_owned();
@@ -1568,6 +1669,29 @@ impl BasaltShell {
         } else {
             args_text.clone()
         };
+        let manual_model_path = self.selected_model.clone().or_else(|| {
+            active_config
+                .as_deref()
+                .and_then(api_models::read_config_model_path)
+        });
+        let api_hash = manual_model_path
+            .as_deref()
+            .and_then(|path| self.api_runtime.hash_for_model_path(path));
+        let api_alias = manual_model_path
+            .as_deref()
+            .and_then(|path| self.api_runtime.alias_for_model_path(path));
+        if api_alias.is_none()
+            && let Some(path) = &manual_model_path
+        {
+            self.api_runtime.enqueue_index(vec![path.clone()]);
+        }
+        if let (Some(alias), Some(cfg)) = (api_alias.as_deref(), active_config.as_deref())
+            && let Err(err) = api_models::write_alias_to_config(cfg, alias)
+        {
+            self.notice = Some(err);
+            cx.notify();
+            return;
+        }
         let combined_args = if self.preset_editing {
             compose_launch_args(self.selected_model.as_deref(), &args_text)
         } else {
@@ -1588,36 +1712,41 @@ impl BasaltShell {
             }
         };
 
-        let label = active_config
-            .as_deref()
-            .and_then(|cfg| std::fs::read_to_string(cfg).ok())
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| {
-                let first = v.get("models")?.get(0)?;
-                first
-                    .get("alias")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| {
-                        first
-                            .get("model")
-                            .and_then(serde_json::Value::as_str)
-                            .and_then(|m| std::path::Path::new(m).file_stem())
-                            .and_then(std::ffi::OsStr::to_str)
-                            .map(ToOwned::to_owned)
-                    })
-            })
-            .or_else(|| {
-                self.selected_model
-                    .as_ref()
-                    .and_then(|p| p.file_stem())
-                    .and_then(std::ffi::OsStr::to_str)
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_else(|| "local-model".to_owned());
+        let label = api_alias.unwrap_or_else(|| {
+            active_config
+                .as_deref()
+                .and_then(|cfg| std::fs::read_to_string(cfg).ok())
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| {
+                    let first = v.get("models")?.get(0)?;
+                    first
+                        .get("alias")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            first
+                                .get("model")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|m| std::path::Path::new(m).file_stem())
+                                .and_then(std::ffi::OsStr::to_str)
+                                .map(ToOwned::to_owned)
+                        })
+                })
+                .or_else(|| {
+                    self.selected_model
+                        .as_ref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(std::ffi::OsStr::to_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "local-model".to_owned())
+        });
 
+        self.api_runtime
+            .note_manual_start(&label, manual_model_path.as_deref(), api_hash);
         if let Err(err) = self.supervisor.start(label, &spec) {
+            self.api_runtime.note_manual_start_failed();
             self.notice = Some(err.to_string());
         } else {
             self.notice = None;
@@ -1988,6 +2117,7 @@ impl BasaltShell {
 
     fn stop_engine(&mut self, cx: &mut Context<Self>) {
         self.supervisor.stop();
+        self.api_runtime.note_stopped();
         self.last_status = self.supervisor.status();
         self.notice = None;
         cx.notify();
@@ -2594,6 +2724,7 @@ impl BasaltShell {
 
     /// Appends a scanned model to the persistent "Added Model Library".
     fn add_model_to_library(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.api_runtime.enqueue_index(vec![path.clone()]);
         if self.is_in_library(&path) {
             return;
         }
@@ -2607,6 +2738,8 @@ impl BasaltShell {
     /// Adds every currently scanned model that is not already in the library.
     fn add_all_scanned_models(&mut self, cx: &mut Context<Self>) {
         let scanned = self.telemetry.lock().models.clone();
+        self.api_runtime
+            .enqueue_index(scanned.iter().map(|m| m.path.clone()).collect());
         let mut added = 0usize;
         for model in scanned {
             if !self.is_in_library(&model.path) {
@@ -2667,6 +2800,7 @@ impl BasaltShell {
         *self.hub_target_dir.lock() = hub_target;
 
         let telemetry = Arc::clone(&self.telemetry);
+        let api_runtime = self.api_runtime.clone();
         let explicit_exe = self.settings.basalt_exe_path.clone();
         let explicit_models_dir = self.settings.models_dir.clone();
         basalt_platform::spawn_thread("basalt-rescan", move || {
@@ -2679,6 +2813,7 @@ impl BasaltShell {
                 .as_deref()
                 .and_then(|dir| discover_basalt_build(dir, explicit_exe.as_deref()));
             let models = models_dir.as_deref().map_or_default(discover_local_models);
+            api_runtime.enqueue_index(models.iter().map(|m| m.path.clone()).collect());
             let mut guard = telemetry.lock();
             guard.discovered_exe = discovered_exe;
             guard.models = models;
@@ -2774,7 +2909,13 @@ impl BasaltShell {
             old.shutdown();
         }
 
-        match start_gateway_on(&host, port, self.settings.enabled_api_keys()) {
+        let model_host: Arc<dyn basalt_gateway::ModelHost> = Arc::new(self.api_runtime.clone());
+        match start_gateway_on_with_host(
+            &host,
+            port,
+            self.settings.enabled_api_keys(),
+            Some(model_host),
+        ) {
             Ok(gw) => {
                 if let Some(target) = preserved_upstream {
                     gw.set_upstream(Some(target));
@@ -4009,6 +4150,14 @@ impl BasaltShell {
                     .child(self.args_input.clone()),
             );
 
+        if let Some(alias_row) = self.render_workbench_alias_row(cx) {
+            launcher_card = launcher_card.child(alias_row);
+        }
+        if self.api_alias_edit.is_some()
+            && let Some(notice) = &self.api_notice
+        {
+            launcher_card = launcher_card.child(theme::type_detail(div()).child(notice.clone()));
+        }
         launcher_card = launcher_card.child(args_block).child(
             div()
                 .flex()
@@ -4097,6 +4246,23 @@ impl BasaltShell {
                             .gap(theme::s_8())
                             .child(
                                 Button::new(
+                                    "btn-api-models-help",
+                                    rust_i18n::t!("api_models.help_button").into_owned(),
+                                )
+                                .variant(if self.api_help_open {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Standard
+                                })
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.toggle_api_help(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(
                                     "btn-seamless-restart",
                                     rust_i18n::t!("workbench.seamless_restart").into_owned(),
                                 )
@@ -4128,6 +4294,11 @@ impl BasaltShell {
                     ),
             )
             .child(self.render_update_banner(cx))
+            .child(if self.api_help_open {
+                self.render_api_help_card(cx).into_any_element()
+            } else {
+                div().into_any_element()
+            })
             .child(monitor::render_scifi_inference_banner(
                 &self
                     .gateway
@@ -4613,6 +4784,627 @@ impl BasaltShell {
             config_json,
         };
         gw.set_runtime_snapshot(Some(snapshot));
+    }
+
+    fn toggle_api_help(&mut self, cx: &mut Context<Self>) {
+        self.api_help_open = !self.api_help_open;
+        if self.api_help_open {
+            self.api_runtime.spawn_help_refresh();
+        }
+        cx.notify();
+    }
+
+    fn start_api_alias_edit(
+        &mut self,
+        target: ApiAliasEditTarget,
+        hash: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .api_runtime
+            .ui_rows()
+            .into_iter()
+            .find(|row| row.hash == hash)
+            .map_or_else(String::new, |row| row.alias);
+        self.api_alias_edit = Some(target);
+        self.api_alias_input.update(cx, |input, cx| {
+            input.set_text(current, cx);
+        });
+        self.api_notice = None;
+        cx.notify();
+    }
+
+    fn open_workbench_alias_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_model.as_deref() else {
+            return;
+        };
+        let Some(hash) = self.api_runtime.hash_for_model_path(path) else {
+            self.api_notice = Some(rust_i18n::t!("api_models.model_not_indexed").into_owned());
+            cx.notify();
+            return;
+        };
+        self.start_api_alias_edit(
+            ApiAliasEditTarget::Workbench { hash: hash.clone() },
+            &hash,
+            cx,
+        );
+    }
+
+    fn cancel_api_alias_edit(&mut self, cx: &mut Context<Self>) {
+        self.api_alias_edit = None;
+        self.api_notice = None;
+        cx.notify();
+    }
+
+    fn save_api_alias(&mut self, hash: &str, cx: &mut Context<Self>) {
+        let raw = self.api_alias_input.read(cx).text().trim().to_owned();
+        match self.api_runtime.set_model_alias(hash, &raw) {
+            Ok(alias) => {
+                self.api_alias_edit = None;
+                self.api_notice =
+                    Some(rust_i18n::t!("api_models.alias_saved").replace("{alias}", &alias));
+            }
+            Err(err) => {
+                self.api_notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_api_auto_default(
+        &mut self,
+        alias: &str,
+        hash: &str,
+        currently_default: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let result = if currently_default {
+            self.api_runtime.set_auto_default(alias, None)
+        } else {
+            self.api_runtime.set_auto_default(alias, Some(hash))
+        };
+        match result {
+            Ok(()) => {
+                self.api_notice = None;
+            }
+            Err(err) => {
+                self.api_notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_workbench_alias_row(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let model_path = self.selected_model.as_ref()?;
+        let hash = self.api_runtime.hash_for_model_path(model_path);
+        let alias = self.api_runtime.alias_for_model_path(model_path);
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(theme::s_8())
+            .child(
+                theme::type_detail(div())
+                    .child(rust_i18n::t!("api_models.workbench_alias_label").into_owned()),
+            )
+            .child(theme::type_mono(div()).child(alias.unwrap_or_else(|| "-".to_owned())));
+        match hash {
+            None => {
+                row = row.child(
+                    theme::type_caption(div())
+                        .child(rust_i18n::t!("api_models.model_indexing").into_owned()),
+                );
+            }
+            Some(hash) => {
+                let editing = matches!(
+                    &self.api_alias_edit,
+                    Some(ApiAliasEditTarget::Workbench { hash: active }) if *active == hash
+                );
+                if editing {
+                    let hash_for_save = hash;
+                    row = row
+                        .child(div().flex_1().min_w_0().child(self.api_alias_input.clone()))
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(
+                                    "btn-wb-alias-save",
+                                    rust_i18n::t!("api_models.save_alias").into_owned(),
+                                )
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        this.save_api_alias(&hash_for_save, cx);
+                                    },
+                                )),
+                            ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(
+                                    "btn-wb-alias-cancel",
+                                    rust_i18n::t!("api_models.cancel").into_owned(),
+                                )
+                                .variant(ButtonVariant::Subtle)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.cancel_api_alias_edit(cx);
+                                    },
+                                )),
+                            ),
+                        );
+                } else {
+                    row = row.child(
+                        div().flex_shrink_0().child(
+                            Button::new(
+                                "btn-wb-alias-edit",
+                                rust_i18n::t!("api_models.edit_alias").into_owned(),
+                            )
+                            .variant(ButtonVariant::Standard)
+                            .size(ButtonSize::Small)
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.open_workbench_alias_edit(cx);
+                                },
+                            )),
+                        ),
+                    );
+                }
+            }
+        }
+        Some(row)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "composes the API model alias rows, auto-load defaults, and idle unload controls"
+    )]
+    fn render_api_models_card(&self, cx: &mut Context<Self>) -> Card {
+        let rows = self.api_runtime.ui_rows();
+        let current_minutes = self.api_runtime.idle_unload_minutes();
+        let mut unload_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::s_6());
+        for minutes in api_models::IDLE_UNLOAD_OPTIONS {
+            let label = if minutes == 0 {
+                rust_i18n::t!("api_models.unload_off").into_owned()
+            } else {
+                rust_i18n::t!("api_models.unload_minutes")
+                    .replace("{minutes}", &minutes.to_string())
+            };
+            let selected = current_minutes == minutes;
+            unload_row = unload_row.child(
+                div().flex_shrink_0().child(
+                    Button::new(format!("btn-api-unload-{minutes}"), label)
+                        .variant(if selected {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Standard
+                        })
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            if let Err(err) = this.api_runtime.set_idle_unload_minutes(minutes) {
+                                this.api_notice = Some(err);
+                            } else {
+                                this.api_notice = None;
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+
+        let help_button = Button::new(
+            "btn-settings-api-help",
+            rust_i18n::t!("api_models.help_button").into_owned(),
+        )
+        .variant(if self.api_help_open {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Standard
+        })
+        .size(ButtonSize::Small)
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.toggle_api_help(cx);
+        }));
+
+        let mut card = Card::new()
+            .heading(rust_i18n::t!("api_models.settings_title").into_owned())
+            .description(rust_i18n::t!("api_models.settings_desc").into_owned())
+            .child(setting_row(
+                rust_i18n::t!("api_models.unload_label").into_owned(),
+                unload_row,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s_8())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        theme::type_detail(div())
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(rust_i18n::t!("api_models.help_rules").into_owned()),
+                    )
+                    .child(div().flex_shrink_0().child(help_button)),
+            );
+
+        if let Some(notice) = &self.api_notice {
+            card = card.child(
+                theme::type_detail(div())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(notice.clone()),
+            );
+        }
+
+        if rows.is_empty() {
+            card = card.child(
+                theme::type_detail(div())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(rust_i18n::t!("api_models.empty_rows").into_owned()),
+            );
+        }
+
+        for row in rows {
+            let short = lifecycle::short_hash(&row.hash);
+            let hash = row.hash.clone();
+            let hash_for_edit = row.hash.clone();
+            let alias = row.alias.clone();
+            let is_default = row.is_auto_default;
+            let is_editing = matches!(
+                &self.api_alias_edit,
+                Some(ApiAliasEditTarget::Model { hash: active }) if *active == row.hash
+            );
+
+            let mut badges: Vec<String> = Vec::new();
+            if row.is_running {
+                badges.push(rust_i18n::t!("api_models.badge_running").into_owned());
+            }
+            if row.is_loading {
+                badges.push(rust_i18n::t!("api_models.badge_loading").into_owned());
+            }
+            if is_default {
+                badges.push(rust_i18n::t!("api_models.badge_default").into_owned());
+            }
+            let status_line = if row.last_success_unix_ms == 0 {
+                rust_i18n::t!("api_models.never_success").into_owned()
+            } else {
+                rust_i18n::t!("api_models.last_success")
+                    .replace("{time}", &format_unix_ms_utc(row.last_success_unix_ms))
+            };
+            let mut left = div()
+                .flex()
+                .flex_col()
+                .gap(theme::s_2())
+                .flex_1()
+                .min_w_0()
+                .child(theme::type_dense(div()).child(format!("{}  ·  {}", row.name, short)))
+                .child(
+                    theme::type_mono(div())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(row.path.display().to_string()),
+                )
+                .child(theme::type_detail(div()).child(format!(
+                    "{}: {}",
+                    rust_i18n::t!("api_models.alias_label"),
+                    alias
+                )));
+            if !badges.is_empty() {
+                left = left.child(theme::type_caption(div()).child(badges.join(" · ")));
+            }
+            left = left.child(theme::type_caption(div()).child(status_line));
+
+            let mut right = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(theme::s_6());
+            let default_label = if is_default {
+                rust_i18n::t!("api_models.clear_default").into_owned()
+            } else {
+                rust_i18n::t!("api_models.set_default").into_owned()
+            };
+            let alias_for_default = alias;
+            let hash_for_default = hash.clone();
+            right = right.child(
+                Button::new(format!("btn-api-default-{short}"), default_label)
+                    .variant(if is_default {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Standard
+                    })
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.toggle_api_auto_default(
+                            &alias_for_default,
+                            &hash_for_default,
+                            is_default,
+                            cx,
+                        );
+                    })),
+            );
+            if !is_editing {
+                let hash_for_button = hash_for_edit;
+                right = right.child(
+                    Button::new(
+                        format!("btn-api-alias-edit-{short}"),
+                        rust_i18n::t!("api_models.edit_alias").into_owned(),
+                    )
+                    .variant(ButtonVariant::Standard)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.start_api_alias_edit(
+                            ApiAliasEditTarget::Model {
+                                hash: hash_for_button.clone(),
+                            },
+                            &hash_for_button,
+                            cx,
+                        );
+                    })),
+                );
+            }
+
+            let mut row_el = div()
+                .flex()
+                .flex_col()
+                .gap(theme::s_6())
+                .w_full()
+                .min_w_0()
+                .p(theme::s_8())
+                .bg(theme::wash())
+                .border(theme::border_1())
+                .border_color(theme::line())
+                .rounded(theme::r_8())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(theme::s_8())
+                        .w_full()
+                        .min_w_0()
+                        .child(left)
+                        .child(right),
+                );
+            if is_editing {
+                let hash_for_save = hash;
+                row_el = row_el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap(theme::s_8())
+                        .child(div().flex_1().min_w_0().child(self.api_alias_input.clone()))
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(
+                                    format!("btn-api-alias-save-{short}"),
+                                    rust_i18n::t!("api_models.save_alias").into_owned(),
+                                )
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        this.save_api_alias(&hash_for_save, cx);
+                                    },
+                                )),
+                            ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(
+                                    format!("btn-api-alias-cancel-{short}"),
+                                    rust_i18n::t!("api_models.cancel").into_owned(),
+                                )
+                                .variant(ButtonVariant::Subtle)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.cancel_api_alias_edit(cx);
+                                    },
+                                )),
+                            ),
+                        ),
+                );
+            }
+            card = card.child(row_el);
+        }
+        card
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "renders the live /v1/models output and per-alias default versus actual model details"
+    )]
+    fn render_api_help_card(&self, cx: &mut Context<Self>) -> Card {
+        let snapshot = self.api_runtime.help_snapshot();
+        let mut card = Card::new()
+            .heading(rust_i18n::t!("api_models.help_title").into_owned())
+            .description(rust_i18n::t!("api_models.help_desc").into_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s_8())
+                    .w_full()
+                    .child(
+                        theme::type_detail(div()).child(
+                            rust_i18n::t!("api_models.help_state")
+                                .replace("{state}", &api_state_label(&snapshot.state_label)),
+                        ),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new(
+                                "btn-api-help-close",
+                                rust_i18n::t!("api_models.help_close").into_owned(),
+                            )
+                            .variant(ButtonVariant::Standard)
+                            .size(ButtonSize::Small)
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.api_help_open = false;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s_4())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        theme::type_detail(div())
+                            .child(rust_i18n::t!("api_models.help_models_json").into_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s_2())
+                            .w_full()
+                            .min_w_0()
+                            .p(theme::s_8())
+                            .bg(theme::wash())
+                            .border(theme::border_1())
+                            .border_color(theme::line())
+                            .rounded(theme::r_8())
+                            .children(
+                                snapshot
+                                    .models_json
+                                    .clone()
+                                    .unwrap_or_else(|| {
+                                        rust_i18n::t!("api_models.help_models_refreshing")
+                                            .into_owned()
+                                    })
+                                    .lines()
+                                    .map(|line| {
+                                        theme::type_mono(div())
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .child(line.to_owned())
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s_6())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        theme::type_detail(div())
+                            .child(rust_i18n::t!("api_models.help_alias_section").into_owned()),
+                    ),
+            );
+
+        if snapshot.aliases.is_empty() {
+            card = card.child(
+                theme::type_detail(div())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(rust_i18n::t!("api_models.help_alias_empty").into_owned()),
+            );
+        }
+
+        for row in snapshot.aliases {
+            let default_text = match &row.default_model {
+                Some(model) => format_model_summary(model),
+                None => rust_i18n::t!("api_models.help_none").into_owned(),
+            };
+            let actual_text = match &row.actual_model {
+                Some(model) => format_model_summary(model),
+                None => rust_i18n::t!("api_models.help_not_running").into_owned(),
+            };
+            let mut row_el = div()
+                .flex()
+                .flex_col()
+                .gap(theme::s_2())
+                .w_full()
+                .min_w_0()
+                .p(theme::s_8())
+                .bg(theme::wash())
+                .border(theme::border_1())
+                .border_color(theme::line())
+                .rounded(theme::r_8())
+                .child(theme::type_dense(div()).child(format!(
+                    "{}  ·  {}",
+                    row.alias,
+                    api_state_label(&row.actual_state)
+                )))
+                .child(theme::type_detail(div()).child(format!(
+                    "{}{}",
+                    rust_i18n::t!("api_models.help_default_model"),
+                    default_text
+                )))
+                .child(
+                    theme::type_mono(div())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(format!(
+                            "{}{}",
+                            rust_i18n::t!("api_models.help_using_config"),
+                            if row.default_config.is_empty() {
+                                rust_i18n::t!("api_models.help_none").into_owned()
+                            } else {
+                                row.default_config
+                            }
+                        )),
+                )
+                .child(theme::type_detail(div()).child(format!(
+                    "{}{}",
+                    rust_i18n::t!("api_models.help_actual_model"),
+                    actual_text
+                )));
+            if !row.actual_config.is_empty() {
+                row_el = row_el.child(
+                    theme::type_mono(div())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(format!(
+                            "{}{}",
+                            rust_i18n::t!("api_models.help_actual_config"),
+                            row.actual_config
+                        )),
+                );
+            }
+            card = card.child(row_el);
+        }
+        card
     }
 
     fn reveal_log_file(&self) {
@@ -5534,6 +6326,12 @@ impl BasaltShell {
             .child(mirrors_toolchain_card)
             .child(gateway_card)
             .child(apikey_card)
+            .child(self.render_api_models_card(cx))
+            .child(if self.api_help_open {
+                self.render_api_help_card(cx).into_any_element()
+            } else {
+                div().into_any_element()
+            })
             .child(python_card)
             .child(about_card)
     }
@@ -6729,6 +7527,49 @@ fn spawn_telemetry_sampler(
 }
 
 /// Returns the current wall-clock time in Unix epoch milliseconds.
+fn format_model_summary(model: &lifecycle::ApiModelSummary) -> String {
+    if model.path.as_os_str().is_empty() {
+        format!("{} · {}", model.name, model.hash_short)
+    } else {
+        format!(
+            "{} · {} · {}",
+            model.name,
+            model.hash_short,
+            model.path.display()
+        )
+    }
+}
+
+fn api_state_label(state: &str) -> String {
+    let key = match state {
+        "Starting" => "api_models.state_starting",
+        "Ready" => "api_models.state_ready",
+        "Failed" => "api_models.state_failed",
+        _ => "api_models.state_idle",
+    };
+    rust_i18n::t!(key).into_owned()
+}
+
+fn format_unix_ms_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
 fn current_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6806,13 +7647,24 @@ pub fn run() -> ExitCode {
         log::info!("adopted already-running Basalt engine without interrupting it");
     }
 
+    let startup_paths: Vec<PathBuf> = settings.library_models.iter().map(PathBuf::from).collect();
+    let api_runtime = lifecycle::ApiRuntime::new(
+        supervisor.clone(),
+        settings.basalt_exe_path.clone(),
+        settings.gateway_port,
+        presets.clone(),
+    );
+    api_runtime.enqueue_startup_sync(startup_paths);
+    let gateway_host: Arc<dyn basalt_gateway::ModelHost> = Arc::new(api_runtime.clone());
+
     // Retry briefly when binding the gateway so a seamless restart hands off the port cleanly.
     let mut gateway = None;
     for attempt in 0..15 {
-        match start_gateway_on(
+        match start_gateway_on_with_host(
             &settings.gateway_host,
             settings.gateway_port,
             settings.enabled_api_keys(),
+            Some(Arc::clone(&gateway_host)),
         ) {
             Ok(handle) => {
                 log::info!(
@@ -6906,6 +7758,7 @@ pub fn run() -> ExitCode {
 
         let close_flag = Arc::clone(&close_to_tray_flag);
         let quit_flag = Arc::clone(&force_quit_flag);
+        let shell_runtime = api_runtime.clone();
         if let Err(err) = cx.open_window(options, move |window, cx| {
             window.on_window_should_close(cx, move |_window, _cx| {
                 if close_flag.load(Ordering::Relaxed) && !quit_flag.load(Ordering::Relaxed) {
@@ -6928,6 +7781,7 @@ pub fn run() -> ExitCode {
                     tray_actions,
                     tray_handle,
                     gateway,
+                    shell_runtime,
                     cx,
                 )
             })
