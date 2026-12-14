@@ -14,7 +14,7 @@ use basalt_core::launch::LaunchProfile;
 use basalt_core::presets::PresetStore;
 use basalt_engines::basalt::{BasaltEngine, discover_basalt_build};
 use basalt_engines::basalt_config::sync_config_before_launch;
-use basalt_engines::contract::{Engine, EngineBuild, EngineId};
+use basalt_engines::contract::{Engine, EngineBuild, EngineError, EngineId, LaunchSpec};
 use basalt_engines::raw_args::build_raw_launch;
 use basalt_engines::supervisor::{EngineStatus, Supervisor};
 use basalt_gateway::{AutoLoadError, ModelHost, ModelsView, ReadyTarget};
@@ -70,17 +70,107 @@ struct LifecycleInner {
     in_flight: usize,
 }
 
+/// Minimal engine control surface used by the API model runtime.
+pub(crate) trait EngineBackend: Send + Sync {
+    /// Current live engine status.
+    fn status(&self) -> EngineStatus;
+
+    /// Spawns an engine process for `model_name`.
+    fn start(&self, model_name: String, spec: &LaunchSpec) -> Result<(), EngineError>;
+
+    /// Stops the running engine, if any.
+    fn stop(&self);
+}
+
+impl EngineBackend for Supervisor {
+    fn status(&self) -> EngineStatus {
+        Self::status(self)
+    }
+
+    fn start(&self, model_name: String, spec: &LaunchSpec) -> Result<(), EngineError> {
+        Self::start(self, model_name, spec)
+    }
+
+    fn stop(&self) {
+        Self::stop(self);
+    }
+}
+
+/// Filesystem locations used by the runtime, injectable for isolated tests.
+#[derive(Clone, Debug)]
+struct RuntimePaths {
+    index_path: PathBuf,
+    store_path: PathBuf,
+    configs_dir: PathBuf,
+    params_dir: PathBuf,
+    data_dir: PathBuf,
+    engines_dir: PathBuf,
+}
+
+impl RuntimePaths {
+    fn from_platform() -> Self {
+        let profile_dir =
+            basalt_platform::paths::profile_dir().unwrap_or_else(|_| PathBuf::from("profile"));
+        let configs_dir =
+            basalt_platform::paths::configs_dir().unwrap_or_else(|_| profile_dir.join("configs"));
+        let params_dir =
+            basalt_platform::paths::params_dir().unwrap_or_else(|_| profile_dir.join("params"));
+        let data_dir = basalt_platform::paths::data_dir().unwrap_or_else(|_| PathBuf::from("data"));
+        let engines_dir =
+            basalt_platform::paths::engines_dir().unwrap_or_else(|_| data_dir.join("engines"));
+        Self {
+            index_path: profile_dir.join("models.json"),
+            store_path: profile_dir.join("api_models.json"),
+            configs_dir,
+            params_dir,
+            data_dir,
+            engines_dir,
+        }
+    }
+}
+
+/// Clock abstraction so idle-unload timing can be tested deterministically.
+#[derive(Clone, Default)]
+struct RuntimeClock {
+    fixed_ms: Option<Arc<AtomicU64>>,
+}
+
+impl RuntimeClock {
+    fn system() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    fn fixed(ms: u64) -> Self {
+        Self {
+            fixed_ms: Some(Arc::new(AtomicU64::new(ms))),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.fixed_ms
+            .as_ref()
+            .map_or_else(now_unix_ms, |value| value.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    fn advance(&self, delta_ms: u64) {
+        if let Some(value) = &self.fixed_ms {
+            value.fetch_add(delta_ms, Ordering::Relaxed);
+        }
+    }
+}
+
 enum IndexJob {
     IndexPaths(Vec<PathBuf>),
     SyncConfigs,
 }
 
 struct RuntimeInner {
-    supervisor: Supervisor,
+    engine: Arc<dyn EngineBackend>,
     index: Mutex<ModelIndex>,
-    index_path: PathBuf,
     store: Mutex<ApiModelsStore>,
-    store_path: PathBuf,
+    paths: RuntimePaths,
     context: Mutex<LaunchContext>,
     watcher: crate::api_models::ConfigWatcherShared,
     extra_configs: Mutex<BTreeSet<PathBuf>>,
@@ -92,6 +182,9 @@ struct RuntimeInner {
     initial_store_mtime_ms: Option<u64>,
     last_help_refresh_ms: AtomicU64,
     help_models_json: Mutex<Option<(u16, String)>>,
+    clock: RuntimeClock,
+    auto_load_timeout: Duration,
+    background_threads: bool,
 }
 
 impl RuntimeInner {
@@ -107,11 +200,11 @@ impl RuntimeInner {
     }
 
     fn save_store(&self, store: &ApiModelsStore) -> Result<(), String> {
-        store.save_to_path(&self.store_path)
+        store.save_to_path(&self.paths.store_path)
     }
 
     fn save_index(&self, index: &ModelIndex) -> Result<(), String> {
-        index.save_to_path(&self.index_path)
+        index.save_to_path(&self.paths.index_path)
     }
 }
 
@@ -210,7 +303,7 @@ fn static_models_json(aliases: &[String]) -> String {
         .unwrap_or_else(|_| "{\"object\":\"list\",\"data\":[]}".to_owned())
 }
 
-fn resolve_build(ctx: &LaunchContext) -> Option<EngineBuild> {
+fn resolve_build(ctx: &LaunchContext, paths: &RuntimePaths) -> Option<EngineBuild> {
     if let Some(raw) = ctx
         .exe_path
         .as_deref()
@@ -229,17 +322,14 @@ fn resolve_build(ctx: &LaunchContext) -> Option<EngineBuild> {
             });
         }
     }
-    let engines_dir = basalt_platform::paths::engines_dir().ok()?;
-    discover_basalt_build(&engines_dir, None)
+    discover_basalt_build(&paths.engines_dir, None)
 }
 
-fn describe_model_launch(ctx: &LaunchContext, model_path: &Path) -> String {
+fn describe_model_launch(ctx: &LaunchContext, paths: &RuntimePaths, model_path: &Path) -> String {
     let stem = model_stem(model_path);
-    if let Ok(params_dir) = basalt_platform::paths::params_dir() {
-        let params_path = params_dir.join(format!("{stem}.launch.json"));
-        if params_path.is_file() {
-            return format!(".launch.json: {}", params_path.display());
-        }
+    let params_path = paths.params_dir.join(format!("{stem}.launch.json"));
+    if params_path.is_file() {
+        return format!(".launch.json: {}", params_path.display());
     }
     let internal_port = ctx.gateway_port.saturating_add(1);
     if let Some(preset) = ctx.presets.default_preset(model_path) {
@@ -276,11 +366,12 @@ fn describe_model_launch(ctx: &LaunchContext, model_path: &Path) -> String {
 
 fn plan_auto_launch(
     ctx: &LaunchContext,
+    paths: &RuntimePaths,
     alias: &str,
     hash: &str,
     model_path: &Path,
-) -> Result<basalt_engines::contract::LaunchSpec, String> {
-    let build = resolve_build(ctx).ok_or_else(|| {
+) -> Result<LaunchSpec, String> {
+    let build = resolve_build(ctx, paths).ok_or_else(|| {
         "basalt.exe not found; configure its path in Settings or place it under data/engines"
             .to_owned()
     })?;
@@ -289,15 +380,13 @@ fn plan_auto_launch(
     }
     let internal_port = ctx.gateway_port.saturating_add(1);
     let stem = model_stem(model_path);
-    let params_path = basalt_platform::paths::params_dir()
-        .ok()
-        .map(|dir| dir.join(format!("{stem}.launch.json")));
-    if let Some(path) = params_path.filter(|p| p.is_file()) {
+    let params_path = paths.params_dir.join(format!("{stem}.launch.json"));
+    if params_path.is_file() {
         let mut profile =
-            LaunchProfile::load_from_path(&path, &stem).map_err(|err| err.to_string())?;
+            LaunchProfile::load_from_path(&params_path, &stem).map_err(|err| err.to_string())?;
         profile.alias = Some(alias.to_owned());
-        let run_dir = basalt_platform::paths::data_dir()
-            .map_err(|err| err.to_string())?
+        let run_dir = paths
+            .data_dir
             .join("run")
             .join("api-models")
             .join(short_hash(hash));
@@ -408,29 +497,47 @@ impl ApiRuntime {
         gateway_port: u16,
         presets: PresetStore,
     ) -> Self {
-        let profile_dir =
-            basalt_platform::paths::profile_dir().unwrap_or_else(|_| PathBuf::from("profile"));
-        let index_path = profile_dir.join("models.json");
-        let store_path = profile_dir.join("api_models.json");
-        let configs_dir =
-            basalt_platform::paths::configs_dir().unwrap_or_else(|_| profile_dir.join("configs"));
-        let index = ModelIndex::load_from_path(&index_path);
-        let initial_store_mtime_ms = if store_path.is_file() {
-            file_signature(&store_path).map(|(_, mtime_ms)| mtime_ms)
+        let engine: Arc<dyn EngineBackend> = Arc::new(supervisor);
+        Self::with_parts(
+            engine,
+            exe_path,
+            gateway_port,
+            presets,
+            RuntimePaths::from_platform(),
+            RuntimeClock::system(),
+            Duration::from_secs(AUTO_LOAD_TIMEOUT_SECS),
+            true,
+        )
+    }
+
+    fn with_parts(
+        engine: Arc<dyn EngineBackend>,
+        exe_path: Option<String>,
+        gateway_port: u16,
+        presets: PresetStore,
+        paths: RuntimePaths,
+        clock: RuntimeClock,
+        auto_load_timeout: Duration,
+        background_threads: bool,
+    ) -> Self {
+        let index = ModelIndex::load_from_path(&paths.index_path);
+        let initial_store_mtime_ms = if paths.store_path.is_file() {
+            file_signature(&paths.store_path).map(|(_, mtime_ms)| mtime_ms)
         } else {
             None
         };
-        let store = ApiModelsStore::load_from_path(&store_path);
+        let store = ApiModelsStore::load_from_path(&paths.store_path);
         let watcher = crate::api_models::ConfigWatcherShared::default();
-        crate::api_models::spawn_config_watcher(watcher.clone(), configs_dir);
+        if background_threads {
+            crate::api_models::spawn_config_watcher(watcher.clone(), paths.configs_dir.clone());
+        }
 
         let (index_tx, index_rx) = std::sync::mpsc::channel::<IndexJob>();
         let inner = Arc::new(RuntimeInner {
-            supervisor,
+            engine,
             index: Mutex::new(index),
-            index_path,
             store: Mutex::new(store),
-            store_path,
+            paths,
             context: Mutex::new(LaunchContext {
                 exe_path,
                 presets,
@@ -446,19 +553,26 @@ impl ApiRuntime {
             initial_store_mtime_ms,
             last_help_refresh_ms: AtomicU64::new(0),
             help_models_json: Mutex::new(None),
+            clock,
+            auto_load_timeout,
+            background_threads,
         });
 
-        let worker_inner = Arc::clone(&inner);
-        basalt_platform::spawn_thread("basalt-api-index", move || {
-            index_worker(worker_inner, index_rx);
-        });
-        let tick_inner = Arc::clone(&inner);
-        basalt_platform::spawn_thread("basalt-api-maintenance", move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(TICK_INTERVAL_MS));
-                tick_runtime(&tick_inner);
-            }
-        });
+        if background_threads {
+            let worker_inner = Arc::clone(&inner);
+            basalt_platform::spawn_thread("basalt-api-index", move || {
+                index_worker(worker_inner, index_rx);
+            });
+            let tick_inner = Arc::clone(&inner);
+            basalt_platform::spawn_thread("basalt-api-maintenance", move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(TICK_INTERVAL_MS));
+                    tick_runtime(&tick_inner);
+                }
+            });
+        } else {
+            drop(index_rx);
+        }
 
         Self { inner }
     }
@@ -600,7 +714,7 @@ impl ApiRuntime {
         let entries: Vec<ModelIndexEntry> =
             self.inner.index.lock().models.values().cloned().collect();
         let store = self.inner.store.lock().clone();
-        let status = self.inner.supervisor.status();
+        let status = self.inner.engine.status();
         let (running, starting) = {
             let lc = self.inner.lifecycle.lock();
             (lc.running.clone(), lc.starting.clone())
@@ -797,9 +911,7 @@ impl ApiRuntime {
 
     fn config_candidates(&self) -> BTreeSet<PathBuf> {
         let mut candidates = BTreeSet::new();
-        if let Ok(configs_dir) = basalt_platform::paths::configs_dir()
-            && let Ok(entries) = std::fs::read_dir(configs_dir)
-        {
+        if let Ok(entries) = std::fs::read_dir(&self.inner.paths.configs_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path
@@ -861,7 +973,7 @@ impl ApiRuntime {
 
     /// Requests an asynchronous refresh of the upstream /v1/models body used by the help panel.
     pub(crate) fn spawn_help_refresh(&self) {
-        let EngineStatus::Ready { port, .. } = self.inner.supervisor.status() else {
+        let EngineStatus::Ready { port, .. } = self.inner.engine.status() else {
             return;
         };
         let inner = Arc::clone(&self.inner);
@@ -884,7 +996,7 @@ impl ApiRuntime {
         let entries = self.inner.index.lock().clone();
         let store = self.inner.store.lock().clone();
         let ctx = self.inner.context.lock().clone();
-        let status = self.inner.supervisor.status();
+        let status = self.inner.engine.status();
         let (running, starting) = {
             let lc = self.inner.lifecycle.lock();
             (lc.running.clone(), lc.starting.clone())
@@ -946,7 +1058,7 @@ impl ApiRuntime {
                 hash_short: short_hash(&entry.sha256),
             });
             let default_config = default_entry.map_or_else(String::new, |entry| {
-                describe_model_launch(&ctx, Path::new(&entry.path))
+                describe_model_launch(&ctx, &self.inner.paths, Path::new(&entry.path))
             });
 
             let actual_identity = match &status {
@@ -991,7 +1103,8 @@ impl ApiRuntime {
                     });
                 actual_model = entry_summary(actual_entry, &identity.alias);
                 if let Some(entry) = actual_entry {
-                    actual_config = describe_model_launch(&ctx, Path::new(&entry.path));
+                    actual_config =
+                        describe_model_launch(&ctx, &self.inner.paths, Path::new(&entry.path));
                     if default_hash
                         .as_deref()
                         .is_some_and(|hash| !hash.eq_ignore_ascii_case(&entry.sha256))
@@ -1052,9 +1165,9 @@ impl ApiRuntime {
                 available: self.available_aliases(),
             });
         }
-        let deadline = Instant::now() + Duration::from_secs(AUTO_LOAD_TIMEOUT_SECS);
+        let deadline = Instant::now() + self.inner.auto_load_timeout;
         loop {
-            let status = self.inner.supervisor.status();
+            let status = self.inner.engine.status();
             match status {
                 EngineStatus::Ready { port, model_name } => {
                     let running = self.running_identity_fallback(&model_name);
@@ -1117,7 +1230,7 @@ impl ApiRuntime {
                                 ),
                             });
                         }
-                        let current_status = self.inner.supervisor.status();
+                        let current_status = self.inner.engine.status();
                         if !matches!(
                             current_status,
                             EngineStatus::Idle | EngineStatus::Failed { .. }
@@ -1165,12 +1278,13 @@ impl ApiRuntime {
                         };
                         let launch_result = {
                             let ctx = self.inner.context.lock().clone();
-                            plan_auto_launch(&ctx, &alias, &hash, &model_path).and_then(|spec| {
-                                self.inner
-                                    .supervisor
-                                    .start(alias.clone(), &spec)
-                                    .map_err(|err| err.to_string())
-                            })
+                            plan_auto_launch(&ctx, &self.inner.paths, &alias, &hash, &model_path)
+                                .and_then(|spec| {
+                                    self.inner
+                                        .engine
+                                        .start(alias.clone(), &spec)
+                                        .map_err(|err| err.to_string())
+                                })
                         };
                         if let Err(message) = launch_result {
                             let mut lc = self.inner.lifecycle.lock();
@@ -1215,7 +1329,7 @@ impl ApiRuntime {
         owns_start: bool,
     ) -> Result<ReadyTarget, AutoLoadError> {
         loop {
-            let status = self.inner.supervisor.status();
+            let status = self.inner.engine.status();
             match status {
                 EngineStatus::Ready { port, model_name } => {
                     let running_alias = {
@@ -1235,7 +1349,7 @@ impl ApiRuntime {
                         let running_alias = identity.alias.clone();
                         lc.running = Some(identity);
                         if !was_ready {
-                            lc.last_activity_unix_ms = now_unix_ms();
+                            lc.last_activity_unix_ms = self.inner.clock.now_ms();
                         }
                         self.inner.cv.notify_all();
                         running_alias
@@ -1264,7 +1378,7 @@ impl ApiRuntime {
                         if Instant::now() >= deadline {
                             return Err(AutoLoadError::Timeout {
                                 alias: requested.to_owned(),
-                                timeout_secs: AUTO_LOAD_TIMEOUT_SECS,
+                                timeout_secs: self.inner.auto_load_timeout.as_secs().max(1),
                             });
                         }
                         self.wait_tick();
@@ -1328,7 +1442,7 @@ impl ApiRuntime {
                     }
                     if !pending_dispatch {
                         // Another attempt may be starting right now; re-evaluate from the top.
-                        let status_now = self.inner.supervisor.status();
+                        let status_now = self.inner.engine.status();
                         if matches!(status_now, EngineStatus::Starting { .. }) {
                             continue;
                         }
@@ -1336,7 +1450,7 @@ impl ApiRuntime {
                     if Instant::now() >= deadline {
                         return Err(AutoLoadError::Timeout {
                             alias: requested.to_owned(),
-                            timeout_secs: AUTO_LOAD_TIMEOUT_SECS,
+                            timeout_secs: self.inner.auto_load_timeout.as_secs().max(1),
                         });
                     }
                     self.wait_tick();
@@ -1366,7 +1480,7 @@ impl ApiRuntime {
                     }
                     if Instant::now() >= deadline {
                         if owns_start {
-                            self.inner.supervisor.stop();
+                            self.inner.engine.stop();
                         }
                         {
                             let mut lc = self.inner.lifecycle.lock();
@@ -1382,7 +1496,7 @@ impl ApiRuntime {
                         self.inner.bump();
                         return Err(AutoLoadError::Timeout {
                             alias: requested.to_owned(),
-                            timeout_secs: AUTO_LOAD_TIMEOUT_SECS,
+                            timeout_secs: self.inner.auto_load_timeout.as_secs().max(1),
                         });
                     }
                     let mut lc = self.inner.lifecycle.lock();
@@ -1460,7 +1574,7 @@ impl ApiRuntime {
     /// Returns available aliases for model-list answers and missing-model errors.
     #[must_use]
     pub(crate) fn available_aliases(&self) -> Vec<String> {
-        match self.inner.supervisor.status() {
+        match self.inner.engine.status() {
             EngineStatus::Ready { model_name, .. } => {
                 vec![self.running_identity_fallback(&model_name).alias]
             }
@@ -1479,7 +1593,7 @@ impl ApiRuntime {
     /// Decides how the gateway answers GET /v1/models for the current engine state.
     #[must_use]
     pub(crate) fn models_view_for_gateway(&self) -> ModelsView {
-        match self.inner.supervisor.status() {
+        match self.inner.engine.status() {
             EngineStatus::Ready { port, .. } => ModelsView::PassThrough { port },
             EngineStatus::Starting { model_name, .. } => {
                 let alias = {
@@ -1521,8 +1635,8 @@ impl ApiRuntime {
         reason = "status transition updates lifecycle state and notifies waiters after releasing"
     )]
     fn observe_status(&self) {
-        let status = self.inner.supervisor.status();
-        let now = now_unix_ms();
+        let status = self.inner.engine.status();
+        let now = self.inner.clock.now_ms();
         let mut changed = false;
         {
             let mut lc = self.inner.lifecycle.lock();
@@ -1567,10 +1681,12 @@ impl ApiRuntime {
     }
 
     fn maybe_spawn_help_refresh(&self) {
-        if !matches!(self.inner.supervisor.status(), EngineStatus::Ready { .. }) {
+        if !self.inner.background_threads
+            || !matches!(self.inner.engine.status(), EngineStatus::Ready { .. })
+        {
             return;
         }
-        let now = now_unix_ms();
+        let now = self.inner.clock.now_ms();
         let last = self.inner.last_help_refresh_ms.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= HELP_REFRESH_INTERVAL_MS {
             self.inner
@@ -1581,14 +1697,14 @@ impl ApiRuntime {
     }
 
     fn check_idle_unload(&self) {
-        if !matches!(self.inner.supervisor.status(), EngineStatus::Ready { .. }) {
+        if !matches!(self.inner.engine.status(), EngineStatus::Ready { .. }) {
             return;
         }
         let minutes = self.inner.store.lock().idle_unload_minutes;
         if minutes == 0 {
             return;
         }
-        let now = now_unix_ms();
+        let now = self.inner.clock.now_ms();
         let should_stop = {
             let lc = self.inner.lifecycle.lock();
             lc.in_flight == 0
@@ -1597,7 +1713,7 @@ impl ApiRuntime {
         };
         if should_stop {
             log::info!("auto-unloading idle model after {minutes} minutes");
-            self.inner.supervisor.stop();
+            self.inner.engine.stop();
             self.note_stopped();
         }
     }
@@ -1677,8 +1793,12 @@ impl ApiRuntime {
 
     fn seed_alias(&self, model_path: &Path) -> (String, String) {
         let stem = model_stem(model_path);
-        if let Ok(params_dir) = basalt_platform::paths::params_dir() {
-            let params_path = params_dir.join(format!("{stem}.launch.json"));
+        {
+            let params_path = self
+                .inner
+                .paths
+                .params_dir
+                .join(format!("{stem}.launch.json"));
             if params_path.is_file()
                 && let Ok(profile) = LaunchProfile::load_from_path(&params_path, &stem)
                 && let Some(alias) = profile
@@ -1863,5 +1983,1346 @@ impl ModelHost for ApiRuntime {
 
     fn note_chat_aborted(&self) {
         Self::note_chat_aborted(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api_models::{ApiModelsStore, ModelIndex, build_index_entry};
+    use basalt_core::launch::{DrafterMode, KvCacheType, LaunchProfile, VisionMode};
+    use basalt_core::presets::PresetStore;
+    use basalt_engines::contract::{EngineError, LaunchSpec};
+    use basalt_gateway::{AutoLoadError, ModelsView};
+    use parking_lot::Mutex;
+    use tempfile::TempDir;
+
+    #[derive(Default)]
+    struct MockState {
+        status: EngineStatus,
+        start_calls: Vec<(String, LaunchSpec)>,
+        stop_calls: u32,
+        auto_ready_port: Option<u16>,
+        start_error: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct MockEngine {
+        state: Arc<Mutex<MockState>>,
+        changed: Arc<Condvar>,
+    }
+
+    impl MockEngine {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockState::default())),
+                changed: Arc::new(Condvar::new()),
+            }
+        }
+
+        fn set_auto_ready(&self, port: Option<u16>) {
+            self.state.lock().auto_ready_port = port;
+        }
+
+        fn set_start_error(&self, message: Option<&str>) {
+            self.state.lock().start_error = message.map(str::to_owned);
+        }
+
+        fn set_status(&self, status: EngineStatus) {
+            self.state.lock().status = status;
+            self.changed.notify_all();
+        }
+
+        fn start_calls(&self) -> Vec<(String, LaunchSpec)> {
+            self.state.lock().start_calls.clone()
+        }
+
+        fn stop_calls(&self) -> u32 {
+            self.state.lock().stop_calls
+        }
+
+        fn status(&self) -> EngineStatus {
+            self.state.lock().status.clone()
+        }
+
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "condvar wait loop keeps the mock state guard for each poll"
+        )]
+        fn wait_for_start_calls(
+            &self,
+            count: usize,
+            timeout: Duration,
+        ) -> Vec<(String, LaunchSpec)> {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.state.lock();
+            loop {
+                if state.start_calls.len() >= count {
+                    return state.start_calls.clone();
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for {count} start calls; got {}",
+                    state.start_calls.len()
+                );
+                let _ = self.changed.wait_for(&mut state, remaining);
+            }
+        }
+    }
+
+    impl EngineBackend for MockEngine {
+        fn status(&self) -> EngineStatus {
+            Self::status(self)
+        }
+
+        fn start(&self, model_name: String, spec: &LaunchSpec) -> Result<(), EngineError> {
+            let mut state = self.state.lock();
+            state.start_calls.push((model_name.clone(), spec.clone()));
+            if let Some(message) = state.start_error.take() {
+                drop(state);
+                self.changed.notify_all();
+                return Err(EngineError::Incompatible(message));
+            }
+            if let Some(port) = state.auto_ready_port {
+                state.status = EngineStatus::Ready { model_name, port };
+            } else {
+                state.status = EngineStatus::Starting {
+                    model_name,
+                    port: spec.port,
+                    detail: "loading".to_owned(),
+                };
+            }
+            drop(state);
+            self.changed.notify_all();
+            Ok(())
+        }
+
+        fn stop(&self) {
+            let mut state = self.state.lock();
+            state.stop_calls += 1;
+            state.status = EngineStatus::Idle;
+            drop(state);
+            self.changed.notify_all();
+        }
+    }
+
+    struct TestEnv {
+        _dir: TempDir,
+        root: PathBuf,
+        profile_dir: PathBuf,
+        configs_dir: PathBuf,
+        params_dir: PathBuf,
+        data_dir: PathBuf,
+        engines_dir: PathBuf,
+        exe_path: PathBuf,
+        engine: MockEngine,
+        clock: RuntimeClock,
+        gateway_port: u16,
+        timeout: Duration,
+        presets: PresetStore,
+        runtime: ApiRuntime,
+    }
+
+    impl TestEnv {
+        fn new() -> Self {
+            Self::with_options(15554, Duration::from_secs(3), 1_700_000_000_000, None)
+        }
+
+        fn immediate(port: u16) -> Self {
+            Self::with_options(16000, Duration::from_secs(3), 1_700_000_000_000, Some(port))
+        }
+
+        fn with_options(
+            gateway_port: u16,
+            timeout: Duration,
+            clock_ms: u64,
+            auto_ready_port: Option<u16>,
+        ) -> Self {
+            let dir = TempDir::new().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let profile_dir = root.join("profile");
+            let configs_dir = profile_dir.join("configs");
+            let params_dir = profile_dir.join("params");
+            let data_dir = root.join("data");
+            let engines_dir = data_dir.join("engines");
+            for path in [
+                &profile_dir,
+                &configs_dir,
+                &params_dir,
+                &data_dir,
+                &engines_dir,
+                &root.join("models"),
+            ] {
+                std::fs::create_dir_all(path).expect("create test dir");
+            }
+            let exe_path = engines_dir.join("basalt.exe");
+            std::fs::write(&exe_path, b"mock").expect("write mock exe");
+            let engine = MockEngine::new();
+            engine.set_auto_ready(auto_ready_port);
+            let clock = RuntimeClock::fixed(clock_ms);
+            let presets = PresetStore::default();
+            let runtime = build_runtime(
+                &engine,
+                &exe_path,
+                gateway_port,
+                &presets,
+                RuntimePaths {
+                    index_path: profile_dir.join("models.json"),
+                    store_path: profile_dir.join("api_models.json"),
+                    configs_dir: configs_dir.clone(),
+                    params_dir: params_dir.clone(),
+                    data_dir: data_dir.clone(),
+                    engines_dir: engines_dir.clone(),
+                },
+                &clock,
+                timeout,
+            );
+            Self {
+                _dir: dir,
+                root,
+                profile_dir,
+                configs_dir,
+                params_dir,
+                data_dir,
+                engines_dir,
+                exe_path,
+                engine,
+                clock,
+                gateway_port,
+                timeout,
+                presets,
+                runtime,
+            }
+        }
+
+        fn runtime_paths(&self) -> RuntimePaths {
+            RuntimePaths {
+                index_path: self.profile_dir.join("models.json"),
+                store_path: self.profile_dir.join("api_models.json"),
+                configs_dir: self.configs_dir.clone(),
+                params_dir: self.params_dir.clone(),
+                data_dir: self.data_dir.clone(),
+                engines_dir: self.engines_dir.clone(),
+            }
+        }
+
+        fn reopen(&mut self) {
+            self.runtime = build_runtime(
+                &self.engine,
+                &self.exe_path,
+                self.gateway_port,
+                &self.presets,
+                self.runtime_paths(),
+                &self.clock,
+                self.timeout,
+            );
+        }
+
+        fn sync_context(&self) {
+            self.runtime.update_context(
+                Some(self.exe_path.to_string_lossy().into_owned()),
+                self.presets.clone(),
+                self.gateway_port,
+            );
+        }
+
+        fn set_presets(&mut self, presets: PresetStore) {
+            self.presets = presets;
+            self.sync_context();
+        }
+
+        fn update_gateway_port(&mut self, port: u16) {
+            self.gateway_port = port;
+            self.sync_context();
+        }
+
+        fn add_model(&self, stem: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.root.join("models").join(format!("{stem}.basalt"));
+            std::fs::write(&path, bytes).expect("write model file");
+            path
+        }
+
+        fn index(&self, paths: &[PathBuf]) {
+            self.runtime.process_index_paths(paths.to_vec());
+        }
+
+        fn hash(&self, path: &Path) -> String {
+            self.runtime
+                .hash_for_model_path(path)
+                .expect("indexed hash")
+        }
+
+        fn alias(&self, path: &Path) -> String {
+            self.runtime
+                .alias_for_model_path(path)
+                .expect("model alias")
+        }
+
+        fn row(&self, hash: &str) -> ApiModelRow {
+            self.runtime
+                .ui_rows()
+                .into_iter()
+                .find(|row| row.hash == hash)
+                .expect("ui row")
+        }
+
+        fn write_config(&self, name: &str, model: &Path, alias: &str) -> PathBuf {
+            let path = self.configs_dir.join(name);
+            let value = serde_json::json!({
+                "version": 2,
+                "custom-keep": "yes",
+                "server": { "host": "127.0.0.1", "port": 9999 },
+                "models": [{
+                    "model": model.to_string_lossy(),
+                    "alias": alias,
+                    "max-context": 32768
+                }]
+            });
+            std::fs::write(&path, serde_json::to_string_pretty(&value).expect("json"))
+                .expect("write config");
+            path
+        }
+    }
+
+    fn build_runtime(
+        engine: &MockEngine,
+        exe_path: &Path,
+        gateway_port: u16,
+        presets: &PresetStore,
+        paths: RuntimePaths,
+        clock: &RuntimeClock,
+        timeout: Duration,
+    ) -> ApiRuntime {
+        ApiRuntime::with_parts(
+            Arc::new(engine.clone()) as Arc<dyn EngineBackend>,
+            Some(exe_path.to_string_lossy().into_owned()),
+            gateway_port,
+            presets.clone(),
+            paths,
+            clock.clone(),
+            timeout,
+            false,
+        )
+    }
+
+    fn contains_args(args: &[String], pair: (&str, &str)) -> bool {
+        args.windows(2)
+            .any(|window| window[0] == pair.0 && window[1] == pair.1)
+    }
+
+    #[test]
+    fn indexing_seeds_aliases_by_precedence_and_reuses_signature_hash_cache() {
+        let env = TestEnv::new();
+        let model_a = env.add_model("model-a", b"aaaa");
+        let model_b = env.add_model("model-b", b"bbbb");
+        let model_c = env.add_model("model-c", b"cccc");
+        let cfg_a = env.write_config("a.config.json", &model_a, "from-preset");
+        let cfg_b = env.write_config("b.config.json", &model_b, "from-preset");
+
+        let mut launch = LaunchProfile::new_for_model("model-a");
+        launch.alias = Some("from-launch".to_owned());
+        launch
+            .save_to_path(&env.params_dir.join("model-a.launch.json"))
+            .expect("save launch profile");
+
+        let mut presets = PresetStore::default();
+        presets
+            .save_preset(&model_a, "A preset", "--threads 4")
+            .expect("save a preset");
+        presets
+            .set_preset_config_path(&model_a, "A preset", Some(&cfg_a.to_string_lossy()))
+            .expect("bind a config");
+        presets
+            .set_model_default(&model_a, Some("A preset"))
+            .expect("default a");
+        presets
+            .save_preset(&model_b, "B preset", "")
+            .expect("save b preset");
+        presets
+            .set_preset_config_path(&model_b, "B preset", Some(&cfg_b.to_string_lossy()))
+            .expect("bind b config");
+        presets
+            .set_model_default(&model_b, Some("B preset"))
+            .expect("default b");
+        env_placeholder_set_presets(&env, presets);
+
+        env.index(&[model_a.clone(), model_b.clone(), model_c.clone()]);
+        let hash_a = env.hash(&model_a);
+        let hash_b = env.hash(&model_b);
+        let hash_c = env.hash(&model_c);
+        assert_eq!(env.alias(&model_a), "from-launch");
+        assert_eq!(env.alias(&model_b), "from-preset");
+        assert_eq!(env.alias(&model_c), "model-c");
+        {
+            let store = env.runtime.inner.store.lock();
+            assert_eq!(store.models[&hash_a].alias_seeded_from, "config");
+            assert_eq!(store.models[&hash_b].alias_seeded_from, "config");
+            assert_eq!(store.models[&hash_c].alias_seeded_from, "stem");
+        }
+        assert_eq!(read_config_alias(&cfg_a).as_deref(), Some("from-launch"));
+
+        let first_updated = ModelIndex::load_from_path(&env.profile_dir.join("models.json"))
+            .entry_by_path(&model_a)
+            .expect("a entry")
+            .updated_unix_ms;
+        std::thread::sleep(Duration::from_millis(20));
+        env.index(std::slice::from_ref(&model_a));
+        let second_updated = ModelIndex::load_from_path(&env.profile_dir.join("models.json"))
+            .entry_by_path(&model_a)
+            .expect("a entry")
+            .updated_unix_ms;
+        assert_eq!(
+            first_updated, second_updated,
+            "unchanged signature must hit cache"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&model_a, b"changed-model-bytes").expect("rewrite model");
+        env.index(std::slice::from_ref(&model_a));
+        let new_hash = env.hash(&model_a);
+        assert_ne!(new_hash, hash_a);
+        assert_eq!(env.alias(&model_a), "from-launch");
+        assert_eq!(
+            ModelIndex::load_from_path(&env.profile_dir.join("models.json"))
+                .entry_by_path(&model_a)
+                .expect("a entry")
+                .sha256
+                .to_ascii_lowercase(),
+            new_hash
+        );
+    }
+
+    fn env_placeholder_set_presets(env: &TestEnv, presets: PresetStore) {
+        // Tests build runtime with disabled background threads; updating the context is synchronous.
+        env.runtime.update_context(
+            Some(env.exe_path.to_string_lossy().into_owned()),
+            presets,
+            env.gateway_port,
+        );
+    }
+
+    #[test]
+    fn startup_resync_adopts_newer_config_and_rewrites_stale_configs() {
+        let mut env = TestEnv::new();
+        let model_new = env.add_model("m-new", b"new");
+        let model_old = env.add_model("m-old", b"old");
+        let model_blank = env.add_model("m-blank", b"blank");
+        let cfg_new = env.write_config("new.config.json", &model_new, "ignored-old");
+        let cfg_old = env.write_config("old.config.json", &model_old, "config-old");
+        let cfg_blank = env.write_config("blank.config.json", &model_blank, "config-blank");
+
+        let mut index = ModelIndex::default();
+        let mut store = ApiModelsStore::default();
+        for (path, stem, old_alias) in [
+            (&model_new, "m-new", "store-old-new"),
+            (&model_old, "m-old", "store-old"),
+            (&model_blank, "m-blank", "store-old-blank"),
+        ] {
+            let entry = build_index_entry(path).expect("index entry");
+            let hash = entry.sha256.to_ascii_lowercase();
+            index.upsert(entry);
+            store.ensure_entry(&hash, Some(old_alias), stem);
+        }
+        env.runtime.inner.index.lock().clone_from(&index);
+        index
+            .save_to_path(&env.profile_dir.join("models.json"))
+            .expect("save index");
+        store
+            .save_to_path(&env.profile_dir.join("api_models.json"))
+            .expect("save store");
+
+        std::thread::sleep(Duration::from_millis(70));
+        env.write_config("new.config.json", &model_new, "external-new");
+        env.write_config("blank.config.json", &model_blank, "");
+        env.reopen();
+        env.runtime.resync_all_configs();
+
+        assert_eq!(env.alias(&model_new), "external-new");
+        assert_eq!(env.alias(&model_old), "store-old");
+        assert_eq!(env.alias(&model_blank), "m-blank");
+        assert_eq!(read_config_alias(&cfg_new).as_deref(), Some("external-new"));
+        assert_eq!(read_config_alias(&cfg_old).as_deref(), Some("store-old"));
+        assert_eq!(read_config_alias(&cfg_blank).as_deref(), Some("m-blank"));
+    }
+
+    #[test]
+    fn alias_sync_is_bidirectional_and_enforces_single_default_per_shared_alias() {
+        let env = TestEnv::new();
+        let model_a = env.add_model("model-a", b"a");
+        let model_b = env.add_model("model-b", b"b");
+        let cfg1 = env.write_config("a-one.config.json", &model_a, "model-a");
+        let cfg2 = env.write_config("a-two.config.json", &model_a, "model-a");
+        env.index(&[model_a.clone(), model_b.clone()]);
+        let hash_a = env.hash(&model_a);
+        let hash_b = env.hash(&model_b);
+        let _ = env.runtime.take_alias_events();
+
+        // Panel / Workbench edit writes through to every config bound to the model.
+        let canonical = env
+            .runtime
+            .set_model_alias(&hash_a, "panel")
+            .expect("panel alias");
+        assert_eq!(canonical, "panel");
+        assert_eq!(env.alias(&model_a), "panel");
+        assert_eq!(read_config_alias(&cfg1).as_deref(), Some("panel"));
+        assert_eq!(read_config_alias(&cfg2).as_deref(), Some("panel"));
+        let events = env.runtime.take_alias_events();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.config_path == cfg1 && event.alias == "panel")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.config_path == cfg2 && event.alias == "panel")
+        );
+        let config_value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg1).expect("read config"))
+                .expect("config json");
+        assert_eq!(config_value["custom-keep"], "yes");
+
+        // External JSON edit (watcher event) is treated as the latest edit.
+        env.write_config("a-one.config.json", &model_a, "external");
+        env.runtime
+            .apply_config_alias_event(&cfg1, "external", None);
+        assert_eq!(env.alias(&model_a), "external");
+        assert_eq!(read_config_alias(&cfg2).as_deref(), Some("external"));
+
+        // Blank alias falls back to the model filename stem and normalizes the JSON.
+        env.write_config("a-one.config.json", &model_a, "");
+        env.runtime.apply_config_alias_event(&cfg1, "", None);
+        assert_eq!(env.alias(&model_a), "model-a");
+        assert_eq!(read_config_alias(&cfg1).as_deref(), Some("model-a"));
+        assert_eq!(read_config_alias(&cfg2).as_deref(), Some("model-a"));
+
+        // Invalid alias is rejected and the previous alias is restored into JSON.
+        let bad = serde_json::json!({
+            "version": 2,
+            "models": [{ "model": model_a.to_string_lossy(), "alias": "bad\"quote" }]
+        });
+        std::fs::write(&cfg1, bad.to_string()).expect("write invalid config");
+        env.runtime
+            .apply_config_alias_event(&cfg1, "bad\"quote", None);
+        assert_eq!(env.alias(&model_a), "model-a");
+        assert_eq!(read_config_alias(&cfg1).as_deref(), Some("model-a"));
+
+        // Multiple models may share one alias, but only one default model per alias.
+        env.runtime
+            .set_model_alias(&hash_a, "shared")
+            .expect("a shared");
+        env.runtime
+            .set_model_alias(&hash_b, "shared")
+            .expect("b shared");
+        env.runtime
+            .set_auto_default("shared", Some(&hash_a))
+            .expect("default a");
+        assert!(env.row(&hash_a).is_auto_default);
+        assert!(!env.row(&hash_b).is_auto_default);
+        env.runtime
+            .set_auto_default("shared", Some(&hash_b))
+            .expect("default b");
+        assert!(!env.row(&hash_a).is_auto_default);
+        assert!(env.row(&hash_b).is_auto_default);
+
+        env.runtime
+            .set_model_alias(&hash_a, "renamed")
+            .expect("rename a");
+        assert!(env.row(&hash_b).is_auto_default);
+        env.runtime
+            .set_model_alias(&hash_b, "renamed")
+            .expect("rename b");
+        assert!(env.row(&hash_b).is_auto_default);
+        assert!(!env.row(&hash_a).is_auto_default);
+        env.runtime
+            .set_auto_default("renamed", None)
+            .expect("clear default");
+        assert!(!env.row(&hash_b).is_auto_default);
+
+        let persisted = ApiModelsStore::load_from_path(&env.profile_dir.join("api_models.json"));
+        assert_eq!(persisted.models[&hash_b].alias, "renamed");
+        assert!(persisted.auto_load_defaults.is_empty());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies three launch config sources plus help descriptions"
+    )]
+    fn auto_load_uses_launch_json_then_preset_config_then_auto_default_for_current_port() {
+        let mut env = TestEnv::immediate(18001);
+        let model_a = env.add_model("model-a", b"aaaa");
+        let model_b = env.add_model("model-b", b"bbbb");
+        let model_c = env.add_model("model-c", b"cccc");
+
+        let mut launch = LaunchProfile::new_for_model("model-a");
+        launch.alias = Some("launch-alias".to_owned());
+        launch.max_context = Some(131_072);
+        launch.kv_cache = KvCacheType::Int8;
+        launch.drafter = DrafterMode::Mtp;
+        launch.vision = VisionMode::Dynamic;
+        launch.fit_max_tokens = true;
+        launch.extra_args = vec!["--request-lines".to_owned()];
+        launch
+            .save_to_path(&env.params_dir.join("model-a.launch.json"))
+            .expect("save launch profile");
+
+        let cfg_b = env.write_config("qwen.config.json", &model_c, "config-old");
+        let mut presets = PresetStore::default();
+        presets
+            .save_preset(&model_b, "Fast", "--threads 8 --alias cli-alias")
+            .expect("save preset");
+        presets
+            .set_preset_config_path(&model_b, "Fast", Some(&cfg_b.to_string_lossy()))
+            .expect("bind config");
+        presets
+            .set_model_default(&model_b, Some("Fast"))
+            .expect("default preset");
+        env.set_presets(presets);
+
+        env.index(&[model_a.clone(), model_b.clone(), model_c.clone()]);
+        let hash_a = env.hash(&model_a);
+        let hash_b = env.hash(&model_b);
+        let hash_c = env.hash(&model_c);
+        env.runtime
+            .set_model_alias(&hash_a, "api-a")
+            .expect("alias a");
+        env.runtime
+            .set_model_alias(&hash_b, "api-b")
+            .expect("alias b");
+        env.runtime
+            .set_model_alias(&hash_c, "api-c")
+            .expect("alias c");
+        env.runtime
+            .set_auto_default("api-a", Some(&hash_a))
+            .expect("default a");
+        env.runtime
+            .set_auto_default("api-b", Some(&hash_b))
+            .expect("default b");
+        env.runtime
+            .set_auto_default("api-c", Some(&hash_c))
+            .expect("default c");
+
+        // 1) .launch.json has priority and overrides the panel alias into the generated config.
+        let ready = env.runtime.ensure_chat_ready("API-A").expect("load a");
+        assert_eq!(ready.model_name, "api-a");
+        assert_eq!(ready.port, 18_001);
+        let calls = env.engine.start_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "api-a");
+        assert_eq!(calls[0].1.port, 16_001);
+        let run_config = env
+            .data_dir
+            .join("run")
+            .join("api-models")
+            .join(short_hash(&hash_a))
+            .join("basalt_config.json");
+        assert_eq!(calls[0].1.args[0], "serve");
+        assert_eq!(calls[0].1.args[1], "--config");
+        assert_eq!(Path::new(&calls[0].1.args[2]), run_config);
+        assert!(calls[0].1.args.contains(&"--request-lines".to_owned()));
+        let generated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&run_config).expect("run config"))
+                .expect("run config json");
+        assert_eq!(generated["server"]["port"], 16_001);
+        assert_eq!(generated["models"][0]["alias"], "api-a");
+        assert_eq!(
+            generated["models"][0]["model"],
+            model_a.to_string_lossy().as_ref()
+        );
+        assert_eq!(generated["models"][0]["max-context"], 131_072);
+        assert_eq!(generated["models"][0]["kv"], "int8");
+        assert_eq!(generated["models"][0]["drafter"], "mtp");
+        assert_eq!(generated["models"][0]["vision"], "dynamic");
+        assert_eq!(generated["models"][0]["fit-max-tokens"], true);
+
+        // 2) Default preset config path: config gets model + panel alias sync, CLI port is
+        // regenerated for the current gateway port, and non-config fields are preserved.
+        env.engine.set_status(EngineStatus::Idle);
+        env.runtime.note_stopped();
+        env.update_gateway_port(16_010);
+        let ready = env.runtime.ensure_chat_ready("api-b").expect("load b");
+        assert_eq!(ready.port, 18_001);
+        let calls = env.engine.start_calls();
+        assert_eq!(calls.len(), 2);
+        let spec_b = &calls[1].1;
+        assert_eq!(calls[1].0, "api-b");
+        assert_eq!(spec_b.port, 16_011);
+        assert_eq!(spec_b.args[0], "serve");
+        assert_eq!(spec_b.args[1], "--config");
+        assert_eq!(Path::new(&spec_b.args[2]), cfg_b.as_path());
+        assert!(contains_args(&spec_b.args, ("--host", "127.0.0.1")));
+        assert!(contains_args(&spec_b.args, ("--port", "16011")));
+        assert!(contains_args(&spec_b.args, ("--threads", "8")));
+        assert!(
+            !spec_b
+                .args
+                .iter()
+                .any(|arg| arg == "cli-alias" || arg == "--alias")
+        );
+        let synced: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_b).expect("sync cfg"))
+                .expect("sync cfg json");
+        assert_eq!(synced["custom-keep"], "yes");
+        assert_eq!(
+            synced["models"][0]["model"],
+            model_b.to_string_lossy().as_ref()
+        );
+        assert_eq!(synced["models"][0]["alias"], "api-b");
+
+        // 3) No launch profile and no preset: generated serve --model default on current port.
+        env.engine.set_status(EngineStatus::Idle);
+        env.runtime.note_stopped();
+        let ready = env.runtime.ensure_chat_ready("api-c").expect("load c");
+        assert_eq!(ready.port, 18_001);
+        let calls = env.engine.start_calls();
+        assert_eq!(calls.len(), 3);
+        let spec_c = &calls[2].1;
+        assert_eq!(calls[2].0, "api-c");
+        assert_eq!(spec_c.port, 16_011);
+        let model_c_str = model_c.to_string_lossy().into_owned();
+        assert_eq!(
+            spec_c.args,
+            vec![
+                "serve".to_owned(),
+                "--model".to_owned(),
+                model_c_str,
+                "--host".to_owned(),
+                "127.0.0.1".to_owned(),
+                "--port".to_owned(),
+                "16011".to_owned(),
+            ]
+        );
+
+        // Help snapshot describes each alias's launch config source.
+        env.engine.set_status(EngineStatus::Idle);
+        env.runtime.note_stopped();
+        env.runtime.tick();
+        let snapshot = env.runtime.help_snapshot();
+        let row_a = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "api-a")
+            .expect("alias a row");
+        assert!(row_a.default_config.contains(".launch.json:"));
+        let row_b = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "api-b")
+            .expect("alias b row");
+        assert!(row_b.default_config.contains("preset \"Fast\" -> config"));
+        let row_c = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "api-c")
+            .expect("alias c row");
+        assert!(
+            row_c
+                .default_config
+                .contains("auto default -> serve --model")
+        );
+    }
+
+    #[test]
+    fn concurrent_auto_load_is_single_flight_and_conflicts_while_other_alias_loads() {
+        let env = TestEnv::new();
+        let alpha = env.add_model("alpha", b"alpha");
+        let beta = env.add_model("beta", b"beta");
+        env.index(&[alpha.clone(), beta.clone()]);
+        let hash_alpha = env.hash(&alpha);
+        let hash_beta = env.hash(&beta);
+        env.runtime
+            .set_model_alias(&hash_alpha, "alpha")
+            .expect("alias alpha");
+        env.runtime
+            .set_model_alias(&hash_beta, "beta")
+            .expect("alias beta");
+        env.runtime
+            .set_auto_default("alpha", Some(&hash_alpha))
+            .expect("default alpha");
+        env.runtime
+            .set_auto_default("beta", Some(&hash_beta))
+            .expect("default beta");
+
+        let runtime1 = env.runtime.clone();
+        let first = std::thread::spawn(move || runtime1.ensure_chat_ready("alpha"));
+        let calls = env.engine.wait_for_start_calls(1, Duration::from_secs(2));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "alpha");
+        assert_eq!(calls[0].1.port, 15_555);
+
+        let runtime2 = env.runtime.clone();
+        let second = std::thread::spawn(move || runtime2.ensure_chat_ready("ALPHA"));
+        std::thread::sleep(Duration::from_millis(40));
+
+        let conflict = env
+            .runtime
+            .ensure_chat_ready("beta")
+            .expect_err("different alias must conflict while starting");
+        assert!(matches!(conflict, AutoLoadError::Conflict { .. }));
+        assert_eq!(conflict.status().as_u16(), 409);
+        assert_eq!(conflict.kind(), "model_conflict");
+        assert!(conflict.message().contains("alpha"));
+        assert_eq!(env.engine.start_calls().len(), 1, "no second engine start");
+
+        env.engine.set_status(EngineStatus::Ready {
+            port: 19_001,
+            model_name: "alpha".to_owned(),
+        });
+        env.runtime.inner.cv.notify_all();
+        let first_result = first.join().expect("join first").expect("first ready");
+        let second_result = second.join().expect("join second").expect("second ready");
+        for result in [first_result, second_result] {
+            assert_eq!(result.port, 19_001);
+            assert_eq!(result.model_name, "alpha");
+        }
+        assert_eq!(env.engine.start_calls().len(), 1, "single flight");
+        assert_eq!(env.engine.stop_calls(), 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers timeout, backend error, engine exit, and missing model failures"
+    )]
+    fn auto_load_timeout_launch_failure_and_engine_failure_clear_state() {
+        // Timeout path: stop the stuck engine, clear starting state, and allow a later retry.
+        let env =
+            TestEnv::with_options(15_600, Duration::from_millis(150), 1_700_000_000_000, None);
+        let model = env.add_model("timeout-model", b"timeout");
+        env.index(std::slice::from_ref(&model));
+        let hash = env.hash(&model);
+        env.runtime.set_model_alias(&hash, "slow").expect("alias");
+        env.runtime
+            .set_auto_default("slow", Some(&hash))
+            .expect("default");
+        let error = env.runtime.ensure_chat_ready("slow").expect_err("timeout");
+        match &error {
+            AutoLoadError::Timeout {
+                alias,
+                timeout_secs,
+            } => {
+                assert_eq!(alias, "slow");
+                assert_eq!(*timeout_secs, 1);
+            }
+            other => panic!("expected timeout, got {other:?}"),
+        }
+        assert_eq!(error.status().as_u16(), 503);
+        assert_eq!(error.kind(), "model_load_timeout");
+        assert!(error.message().contains("timed out after 1s"));
+        assert_eq!(env.engine.stop_calls(), 1);
+        assert!(matches!(env.engine.status(), EngineStatus::Idle));
+        assert!(env.runtime.inner.lifecycle.lock().starting.is_none());
+        env.engine.set_auto_ready(Some(19_002));
+        let ready = env
+            .runtime
+            .ensure_chat_ready("slow")
+            .expect("retry after timeout");
+        assert_eq!(ready.port, 19_002);
+        assert_eq!(env.engine.start_calls().len(), 2);
+
+        // Launch failure path from the engine backend.
+        env.engine.set_status(EngineStatus::Idle);
+        env.runtime.note_stopped();
+        env.engine.set_start_error(Some("spawn exploded"));
+        let error = env
+            .runtime
+            .ensure_chat_ready("slow")
+            .expect_err("launch failure");
+        match &error {
+            AutoLoadError::LaunchFailed { alias, message } => {
+                assert_eq!(alias, "slow");
+                assert!(message.contains("spawn exploded"));
+            }
+            other => panic!("expected launch failure, got {other:?}"),
+        }
+        assert_eq!(error.status().as_u16(), 502);
+        assert_eq!(error.kind(), "model_load_failed");
+        assert!(env.runtime.inner.lifecycle.lock().starting.is_none());
+        env.engine.set_auto_ready(Some(19_003));
+        assert_eq!(
+            env.runtime
+                .ensure_chat_ready("slow")
+                .expect("retry after launch error")
+                .port,
+            19_003
+        );
+
+        // Engine exits with Failed while a request is waiting.
+        env.engine.set_status(EngineStatus::Idle);
+        env.runtime.note_stopped();
+        env.engine.set_auto_ready(None);
+        let wait_runtime = env.runtime.clone();
+        let waiter = std::thread::spawn(move || wait_runtime.ensure_chat_ready("slow"));
+        env.engine.wait_for_start_calls(5, Duration::from_secs(2));
+        env.engine.set_status(EngineStatus::Failed {
+            message: "weights corrupt".to_owned(),
+            exit_code: Some(1),
+        });
+        env.runtime.inner.cv.notify_all();
+        let error = waiter
+            .join()
+            .expect("join waiter")
+            .expect_err("engine failed");
+        match &error {
+            AutoLoadError::LaunchFailed { alias, message } => {
+                assert_eq!(alias, "slow");
+                assert_eq!(message, "weights corrupt");
+            }
+            other => panic!("expected launch failure, got {other:?}"),
+        }
+        assert_eq!(error.status().as_u16(), 502);
+        assert!(env.runtime.inner.lifecycle.lock().starting.is_none());
+
+        // Missing model file and missing index entry fail clearly without starting anything.
+        let gone = env.add_model("gone", b"gone");
+        env.index(std::slice::from_ref(&gone));
+        let hash_gone = env.hash(&gone);
+        env.runtime
+            .set_model_alias(&hash_gone, "gone")
+            .expect("alias gone");
+        env.runtime
+            .set_auto_default("gone", Some(&hash_gone))
+            .expect("default gone");
+        std::fs::remove_file(&gone).expect("delete model file");
+        env.engine.set_auto_ready(Some(19_004));
+        env.engine.set_status(EngineStatus::Idle);
+        env.runtime.note_stopped();
+        let starts_before = env.engine.start_calls().len();
+        let error = env
+            .runtime
+            .ensure_chat_ready("gone")
+            .expect_err("missing file");
+        assert!(matches!(error, AutoLoadError::LaunchFailed { .. }));
+        assert!(error.message().contains("model file not found"));
+        assert_eq!(env.engine.start_calls().len(), starts_before);
+        {
+            let mut store = env.runtime.inner.store.lock();
+            store.ensure_entry("deadbeef", Some("ghost"), "ghost");
+            store.set_default("ghost", Some("deadbeef"));
+            store
+                .save_to_path(&env.profile_dir.join("api_models.json"))
+                .expect("save store");
+        }
+        let error = env
+            .runtime
+            .ensure_chat_ready("ghost")
+            .expect_err("missing index");
+        assert!(matches!(error, AutoLoadError::LaunchFailed { .. }));
+        assert!(error.message().contains("not indexed"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers validation, state views, and conflict semantics"
+    )]
+    fn alias_validation_errors_ready_conflict_and_state_views() {
+        let env = TestEnv::immediate(18_010);
+        let model_a = env.add_model("model-a", b"a");
+        let model_b = env.add_model("model-b", b"b");
+        env.index(&[model_a.clone(), model_b.clone()]);
+        let hash_a = env.hash(&model_a);
+        let hash_b = env.hash(&model_b);
+        env.runtime
+            .set_model_alias(&hash_a, "qwen4")
+            .expect("alias a");
+        env.runtime
+            .set_model_alias(&hash_b, "llama3")
+            .expect("alias b");
+        env.runtime
+            .set_auto_default("llama3", Some(&hash_b))
+            .expect("default b");
+
+        assert_eq!(
+            env.runtime.models_view_for_gateway(),
+            ModelsView::Static {
+                aliases: vec!["llama3".to_owned()]
+            }
+        );
+        assert_eq!(env.runtime.available_aliases(), vec!["llama3".to_owned()]);
+
+        let missing = env
+            .runtime
+            .ensure_chat_ready("")
+            .expect_err("missing model");
+        assert!(matches!(missing, AutoLoadError::ModelRequired { .. }));
+        assert_eq!(missing.status().as_u16(), 400);
+        assert_eq!(missing.kind(), "invalid_request");
+        assert!(missing.message().contains("available aliases: llama3"));
+        let blank = env
+            .runtime
+            .ensure_chat_ready("   ")
+            .expect_err("blank model");
+        assert!(matches!(blank, AutoLoadError::ModelRequired { .. }));
+
+        for requested in ["qwen4", "llama", "LLAMA3 ", "gpt-4o"] {
+            let error = env
+                .runtime
+                .ensure_chat_ready(requested)
+                .expect_err("alias must match exactly, ignoring case only");
+            match &error {
+                AutoLoadError::UnknownModel {
+                    requested: inner,
+                    available,
+                } => {
+                    assert_eq!(inner, requested);
+                    assert_eq!(available, &vec!["llama3".to_owned()]);
+                }
+                other => panic!("expected unknown model for {requested:?}, got {other:?}"),
+            }
+            assert_eq!(error.status().as_u16(), 400);
+            assert_eq!(error.kind(), "model_not_found");
+            assert!(error.message().contains("available aliases: llama3"));
+        }
+
+        // Failed state still permits auto-loading an enabled alias.
+        env.engine.set_status(EngineStatus::Failed {
+            message: "previous crash".to_owned(),
+            exit_code: Some(78),
+        });
+        let ready = env
+            .runtime
+            .ensure_chat_ready("LLAMA3")
+            .expect("failed state auto-loads");
+        assert_eq!(ready.model_name, "llama3");
+        assert_eq!(ready.port, 18_010);
+        assert_eq!(env.engine.start_calls().len(), 1);
+
+        // Ready with a mismatching alias returns a conflict without hot-switching.
+        env.engine.set_status(EngineStatus::Idle);
+        env.runtime.note_stopped();
+        env.engine.set_status(EngineStatus::Ready {
+            port: 18_011,
+            model_name: "qwen4".to_owned(),
+        });
+        env.runtime
+            .note_manual_start("qwen4", Some(&model_a), Some(hash_a));
+        env.runtime.tick();
+        assert_eq!(
+            env.runtime.models_view_for_gateway(),
+            ModelsView::PassThrough { port: 18_011 }
+        );
+        assert_eq!(env.runtime.available_aliases(), vec!["qwen4".to_owned()]);
+        let conflict = env
+            .runtime
+            .ensure_chat_ready("llama3")
+            .expect_err("ready conflict");
+        assert!(matches!(conflict, AutoLoadError::Conflict { .. }));
+        assert_eq!(conflict.status().as_u16(), 409);
+        assert_eq!(conflict.kind(), "model_conflict");
+        assert!(conflict.message().contains("running model is 'qwen4'"));
+        assert!(
+            conflict
+                .message()
+                .contains("hot-switching is not supported")
+        );
+        assert_eq!(env.engine.start_calls().len(), 1);
+        assert_eq!(env.engine.stop_calls(), 0);
+        let ready = env
+            .runtime
+            .ensure_chat_ready("QWEN4")
+            .expect("running alias matches");
+        assert_eq!(ready.port, 18_011);
+        assert_eq!(ready.model_name, "qwen4");
+        assert_eq!(env.engine.start_calls().len(), 1);
+
+        // Starting another alias exposes only the loading alias and conflicts on other names.
+        env.runtime.note_stopped();
+        env.engine.set_status(EngineStatus::Starting {
+            model_name: "llama3".to_owned(),
+            port: 18_012,
+            detail: "loading".to_owned(),
+        });
+        env.runtime
+            .note_manual_start("llama3", Some(&model_b), Some(hash_b));
+        assert_eq!(
+            env.runtime.models_view_for_gateway(),
+            ModelsView::Static {
+                aliases: vec!["llama3".to_owned()]
+            }
+        );
+        assert_eq!(env.runtime.available_aliases(), vec!["llama3".to_owned()]);
+        let conflict = env
+            .runtime
+            .ensure_chat_ready("qwen4")
+            .expect_err("starting conflict");
+        assert!(matches!(conflict, AutoLoadError::Conflict { .. }));
+        assert!(conflict.message().contains("llama3"));
+        assert!(conflict.message().contains("currently loading"));
+    }
+
+    #[test]
+    fn idle_unload_tracks_only_chat_completion_activity_in_flight_and_success() {
+        let env = TestEnv::immediate(18_100);
+        let model = env.add_model("idle-model", b"idle");
+        env.index(std::slice::from_ref(&model));
+        let hash = env.hash(&model);
+        env.runtime.set_model_alias(&hash, "qwen4").expect("alias");
+        env.runtime
+            .set_auto_default("qwen4", Some(&hash))
+            .expect("default");
+        assert_eq!(env.runtime.idle_unload_minutes(), 30);
+        assert!(env.runtime.set_idle_unload_minutes(7).is_err());
+
+        let ready = env.runtime.ensure_chat_ready("qwen4").expect("load");
+        assert_eq!(ready.port, 18_100);
+        assert_eq!(env.engine.start_calls().len(), 1);
+        env.runtime.tick();
+
+        // Default 30 minutes: 29m59.999s keeps the engine; probes do not reset activity.
+        env.clock.advance(30 * 60_000 - 1);
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), 0);
+        let _ = env.runtime.models_view_for_gateway();
+        let _ = env.runtime.available_aliases();
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), 0);
+        env.clock.advance(1);
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), 1);
+        assert!(matches!(env.engine.status(), EngineStatus::Idle));
+        assert_eq!(
+            env.runtime.models_view_for_gateway(),
+            ModelsView::Static {
+                aliases: vec!["qwen4".to_owned()]
+            }
+        );
+
+        // After unload the next request auto-loads again.
+        env.engine.set_auto_ready(Some(18_101));
+        let ready = env.runtime.ensure_chat_ready("qwen4").expect("reload");
+        assert_eq!(ready.port, 18_101);
+        assert_eq!(env.engine.start_calls().len(), 2);
+
+        // 5-minute option: in-flight requests protect the engine.
+        env.runtime.set_idle_unload_minutes(5).expect("5 min");
+        env.runtime.note_chat_started();
+        env.clock.advance(10 * 60_000);
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), 1, "in-flight must block unload");
+
+        // A completed chat request (even unsuccessful) resets activity.
+        env.runtime
+            .note_chat_completed(Some("qwen4"), false, env.clock.now_ms());
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), 1);
+        env.clock.advance(5 * 60_000 - 1);
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), 1);
+        env.clock.advance(1);
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), 2);
+        assert!(matches!(env.engine.status(), EngineStatus::Idle));
+
+        // Success timestamps update only for successful callbacks, never mappings/defaults.
+        env.engine.set_auto_ready(Some(18_102));
+        let ready = env
+            .runtime
+            .ensure_chat_ready("qwen4")
+            .expect("reload for success");
+        assert_eq!(ready.port, 18_102);
+        env.runtime
+            .set_idle_unload_minutes(0)
+            .expect("disable unload");
+        env.runtime.note_chat_started();
+        env.runtime
+            .note_chat_completed(Some("QWEN4"), false, env.clock.now_ms());
+        assert_eq!(env.row(&hash).last_success_unix_ms, 0);
+
+        env.clock.advance(1_234);
+        env.runtime.note_chat_started();
+        let first_success = env.clock.now_ms();
+        env.runtime
+            .note_chat_completed(Some("qwen4"), true, first_success);
+        assert_eq!(env.row(&hash).last_success_unix_ms, first_success);
+
+        env.clock.advance(500);
+        env.runtime.note_chat_started();
+        env.runtime
+            .note_chat_completed(Some("qwen4"), false, env.clock.now_ms());
+        assert_eq!(env.row(&hash).last_success_unix_ms, first_success);
+
+        env.clock.advance(500);
+        env.runtime.note_chat_started();
+        let second_success = env.clock.now_ms();
+        env.runtime
+            .note_chat_completed(Some("qwen4"), true, second_success);
+        assert_eq!(env.row(&hash).last_success_unix_ms, second_success);
+
+        let persisted = ApiModelsStore::load_from_path(&env.profile_dir.join("api_models.json"));
+        assert_eq!(persisted.models[&hash].last_success_unix_ms, second_success);
+        assert_eq!(persisted.models[&hash].alias, "qwen4");
+        assert_eq!(
+            persisted
+                .auto_load_defaults
+                .get("qwen4")
+                .map(String::as_str),
+            Some(hash.as_str())
+        );
+
+        // Off (0) never unloads, even after a day.
+        let stops_before = env.engine.stop_calls();
+        env.clock.advance(24 * 60 * 60_000);
+        env.runtime.tick();
+        assert_eq!(env.engine.stop_calls(), stops_before);
+        assert!(matches!(env.engine.status(), EngineStatus::Ready { .. }));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all help snapshot states and default versus actual models"
+    )]
+    fn help_snapshot_reports_idle_starting_ready_default_and_actual_models() {
+        let env = TestEnv::new();
+        let model_a = env.add_model("model-a", b"a");
+        let model_b = env.add_model("model-b", b"b");
+        let model_c = env.add_model("model-c", b"c");
+        let mut launch = LaunchProfile::new_for_model("model-a");
+        launch.alias = Some("qwen4".to_owned());
+        launch
+            .save_to_path(&env.params_dir.join("model-a.launch.json"))
+            .expect("launch profile");
+        env.index(&[model_a.clone(), model_b.clone(), model_c.clone()]);
+        let hash_a = env.hash(&model_a);
+        let hash_b = env.hash(&model_b);
+        let hash_c = env.hash(&model_c);
+        env.runtime
+            .set_model_alias(&hash_b, "qwen4")
+            .expect("b shared alias");
+        env.runtime
+            .set_model_alias(&hash_c, "llama3")
+            .expect("c alias");
+        env.runtime
+            .set_auto_default("qwen4", Some(&hash_a))
+            .expect("default a");
+
+        // Idle snapshot: minimal static JSON, only enabled default alias listed.
+        let snapshot = env.runtime.help_snapshot();
+        assert_eq!(snapshot.state_label, "Idle");
+        let json: serde_json::Value =
+            serde_json::from_str(snapshot.models_json.as_deref().expect("idle models json"))
+                .expect("parse models json");
+        assert_eq!(json["object"], "list");
+        let data = json["data"].as_array().expect("model data");
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "qwen4");
+        assert_eq!(data[0]["object"], "model");
+        assert_eq!(data[0]["owned_by"], "basalt-ui");
+        assert!(data[0].get("x_basalt").is_none());
+        assert!(data[0].get("context_length").is_none());
+        let row = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "qwen4")
+            .expect("qwen4 row");
+        let default_model = row.default_model.as_ref().expect("default model");
+        assert_eq!(default_model.name, "model-a");
+        assert_eq!(default_model.hash_short, short_hash(&hash_a));
+        assert!(row.default_config.contains(".launch.json:"));
+        assert_eq!(row.actual_state, "Idle");
+        assert!(row.actual_model.is_none());
+        assert!(row.actual_config.is_empty());
+        let llama = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "llama3")
+            .expect("llama3 row");
+        assert!(llama.default_model.is_none());
+        assert_eq!(llama.actual_state, "Idle");
+
+        // Starting snapshot: only the loading alias and its actual model.
+        env.engine.set_status(EngineStatus::Starting {
+            model_name: "qwen4".to_owned(),
+            port: 18_200,
+            detail: "loading".to_owned(),
+        });
+        env.runtime
+            .note_manual_start("qwen4", Some(&model_a), Some(hash_a.clone()));
+        let snapshot = env.runtime.help_snapshot();
+        assert_eq!(snapshot.state_label, "Starting");
+        let json: serde_json::Value = serde_json::from_str(
+            snapshot
+                .models_json
+                .as_deref()
+                .expect("starting models json"),
+        )
+        .expect("parse starting json");
+        let data = json["data"].as_array().expect("starting data");
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "qwen4");
+        let row = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "qwen4")
+            .expect("qwen4 row");
+        assert_eq!(row.actual_state, "Starting");
+        assert_eq!(row.actual_model.as_ref().expect("actual").name, "model-a");
+        assert_eq!(
+            row.actual_model.as_ref().expect("actual").hash_short,
+            short_hash(&hash_a)
+        );
+        assert!(row.actual_config.contains(".launch.json:"));
+        assert_eq!(
+            env.runtime.models_view_for_gateway(),
+            ModelsView::Static {
+                aliases: vec!["qwen4".to_owned()]
+            }
+        );
+        assert_eq!(env.runtime.available_aliases(), vec!["qwen4".to_owned()]);
+
+        // Ready snapshot: raw upstream body is shown as cached; running model is A.
+        env.engine.set_status(EngineStatus::Ready {
+            port: 18_200,
+            model_name: "qwen4".to_owned(),
+        });
+        *env.runtime.inner.help_models_json.lock() = Some((
+            18_200,
+            "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4\",\"x_custom\":\"kept\"}]}".to_owned(),
+        ));
+        env.runtime.tick();
+        assert!(env.row(&hash_a).is_running);
+        assert!(!env.row(&hash_b).is_running);
+        let snapshot = env.runtime.help_snapshot();
+        assert_eq!(snapshot.state_label, "Ready");
+        assert!(
+            snapshot
+                .models_json
+                .as_deref()
+                .expect("cached models body")
+                .contains("x_custom")
+        );
+        let row = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "qwen4")
+            .expect("qwen4 row");
+        assert_eq!(row.actual_state, "Ready");
+        assert_eq!(row.actual_model.as_ref().expect("actual").name, "model-a");
+        assert_eq!(
+            env.runtime.models_view_for_gateway(),
+            ModelsView::PassThrough { port: 18_200 }
+        );
+        assert_eq!(env.runtime.available_aliases(), vec!["qwen4".to_owned()]);
+
+        // Switching the default to B while A is still running is display-only and flagged.
+        env.runtime
+            .set_auto_default("qwen4", Some(&hash_b))
+            .expect("default b");
+        assert_eq!(env.engine.stop_calls(), 0);
+        assert!(matches!(env.engine.status(), EngineStatus::Ready { .. }));
+        assert!(env.row(&hash_b).is_auto_default);
+        assert!(!env.row(&hash_a).is_auto_default);
+        let snapshot = env.runtime.help_snapshot();
+        let row = snapshot
+            .aliases
+            .iter()
+            .find(|row| row.alias == "qwen4")
+            .expect("qwen4 row");
+        assert_eq!(row.default_model.as_ref().expect("default").name, "model-b");
+        assert_eq!(row.actual_model.as_ref().expect("actual").name, "model-a");
+        assert!(row.actual_config.contains("differs from default model"));
     }
 }

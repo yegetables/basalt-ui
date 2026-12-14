@@ -1448,22 +1448,42 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct CaptureMockState {
+        sink: Arc<Mutex<Option<Vec<u8>>>>,
+        status: StatusCode,
+        body: &'static str,
+    }
+
     async fn spawn_capture_mock() -> (
         u16,
         Arc<Mutex<Option<Vec<u8>>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_capture_mock_with(
+            StatusCode::OK,
+            r#"{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+        )
+        .await
+    }
+
+    async fn spawn_capture_mock_with(
+        status: StatusCode,
+        response_body: &'static str,
+    ) -> (
+        u16,
+        Arc<Mutex<Option<Vec<u8>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         async fn chat_capture(
-            axum::extract::State(sink): axum::extract::State<Arc<Mutex<Option<Vec<u8>>>>>,
+            axum::extract::State(state): axum::extract::State<CaptureMockState>,
             body: axum::body::Bytes,
         ) -> Response {
-            *sink.lock() = Some(body.to_vec());
+            *state.sink.lock() = Some(body.to_vec());
             (
-                StatusCode::OK,
+                state.status,
                 [(header::CONTENT_TYPE, "application/json")],
-                Body::from(
-                    r#"{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
-                ),
+                Body::from(state.body),
             )
                 .into_response()
         }
@@ -1474,13 +1494,55 @@ mod tests {
         let sink: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let app = Router::new()
             .route("/v1/chat/completions", post(chat_capture))
-            .with_state(Arc::clone(&sink));
+            .with_state(CaptureMockState {
+                sink: Arc::clone(&sink),
+                status,
+                body: response_body,
+            });
         let handle = tokio::spawn(async move {
             axum::serve(listener, app)
                 .await
                 .expect("capture mock serve");
         });
         (port, sink, handle)
+    }
+
+    async fn spawn_models_mock(body: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("models mock bind");
+        let port = listener.local_addr().expect("models mock addr").port();
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    Body::from(body),
+                )
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("models mock serve");
+        });
+        (port, handle)
+    }
+
+    fn chat_request_for(body: &str) -> String {
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    async fn wait_for_completed(host: &MockHost, count: usize) {
+        for _ in 0..60 {
+            if host.state.lock().completed.len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
@@ -1582,5 +1644,157 @@ mod tests {
 
         gateway.shutdown();
         mock.abort();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::significant_drop_tightening,
+        reason = "covers timeout, launch failure, raw models pass-through, and token criteria"
+    )]
+    async fn model_host_maps_load_failures_passes_ready_models_raw_and_flags_non_success_tokens() {
+        let host = MockHost::new();
+        host.set_view(
+            ModelsView::Static {
+                aliases: vec!["qwen4".to_owned()],
+            },
+            vec!["qwen4".to_owned()],
+        );
+        let host_for_gateway: Arc<dyn ModelHost> = Arc::new(host.clone());
+        let mut gateway =
+            start_gateway_on_with_host("127.0.0.1", 0, Vec::new(), Some(host_for_gateway))
+                .expect("gateway");
+        let port = gateway.port();
+        let chat_body = r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat_req = chat_request_for(chat_body);
+
+        // Timeout from the host maps to 503 and records telemetry with the error.
+        host.set_ensure(Err(AutoLoadError::Timeout {
+            alias: "qwen4".to_owned(),
+            timeout_secs: 180,
+        }));
+        let timeout = send_raw(port, &chat_req).await;
+        assert!(timeout.starts_with("HTTP/1.1 503"), "{timeout}");
+        assert!(timeout.contains("model_load_timeout"), "{timeout}");
+        assert!(timeout.contains("timed out after 180s"), "{timeout}");
+        let record = gateway.recent_requests(1).remove(0);
+        assert_eq!(record.path, "/v1/chat/completions");
+        assert_eq!(record.status, 503);
+        assert_eq!(record.model.as_deref(), Some("qwen4"));
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("timed out after 180s"))
+        );
+
+        // Launch failure maps to 502 and records telemetry.
+        host.set_ensure(Err(AutoLoadError::LaunchFailed {
+            alias: "qwen4".to_owned(),
+            message: "spawn exploded".to_owned(),
+        }));
+        let failed = send_raw(port, &chat_req).await;
+        assert!(failed.starts_with("HTTP/1.1 502"), "{failed}");
+        assert!(failed.contains("model_load_failed"), "{failed}");
+        assert!(failed.contains("spawn exploded"), "{failed}");
+        let record = gateway.recent_requests(1).remove(0);
+        assert_eq!(record.status, 502);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("spawn exploded"))
+        );
+        {
+            let state = host.state.lock();
+            assert_eq!(state.started, 0, "failed requests must not count in flight");
+            assert_eq!(state.aborted, 0);
+            assert!(state.completed.is_empty());
+        }
+
+        // Ready state proxies the engine's /v1/models body completely unchanged.
+        let raw_models = r#"{"object":"list","custom":"keep-me","data":[{"id":"Qwen4","context_length":123,"supported_efforts":["low","high"],"x_basalt":{"schema_version":7}}]}"#;
+        let (models_port, models_mock) = spawn_models_mock(raw_models).await;
+        host.set_view(
+            ModelsView::PassThrough { port: models_port },
+            vec!["Qwen4".to_owned()],
+        );
+        let models = send_raw(
+            port,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(models.starts_with("HTTP/1.1 200"), "{models}");
+        assert!(models.contains(raw_models), "{models}");
+        assert!(!models.contains(r#""owned_by":"basalt-ui""#), "{models}");
+        let health = send_raw(
+            port,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+        {
+            let state = host.state.lock();
+            assert_eq!(
+                state.started, 0,
+                "models/health probes are not chat activity"
+            );
+            assert!(state.completed.is_empty());
+            assert_eq!(state.aborted, 0);
+        }
+
+        // 2xx with zero completion tokens is NOT a successful token-producing request.
+        let (zero_port, _zero_sink, zero_mock) = spawn_capture_mock_with(
+            StatusCode::OK,
+            r#"{"id":"chatcmpl-zero","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}"#,
+        )
+        .await;
+        host.set_ensure(Ok(ReadyTarget {
+            port: zero_port,
+            model_name: "qwen4".to_owned(),
+        }));
+        let zero = send_raw(port, &chat_req).await;
+        assert!(zero.starts_with("HTTP/1.1 200"), "{zero}");
+        wait_for_completed(&host, 1).await;
+        {
+            let state = host.state.lock();
+            assert_eq!(state.started, 1);
+            assert_eq!(state.completed, vec![(Some("qwen4".to_owned()), false)]);
+            assert_eq!(state.aborted, 0);
+        }
+
+        // Non-2xx upstream responses are never successful, even with positive token counts.
+        let (error_port, _error_sink, error_mock) = spawn_capture_mock_with(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"message":"boom"},"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+        )
+        .await;
+        host.set_ensure(Ok(ReadyTarget {
+            port: error_port,
+            model_name: "qwen4".to_owned(),
+        }));
+        let error_response = send_raw(port, &chat_req).await;
+        assert!(
+            error_response.starts_with("HTTP/1.1 500"),
+            "{error_response}"
+        );
+        wait_for_completed(&host, 2).await;
+        {
+            let state = host.state.lock();
+            assert_eq!(state.started, 2);
+            assert_eq!(
+                state.completed,
+                vec![
+                    (Some("qwen4".to_owned()), false),
+                    (Some("qwen4".to_owned()), false),
+                ]
+            );
+            assert_eq!(state.aborted, 0);
+        }
+
+        gateway.shutdown();
+        models_mock.abort();
+        zero_mock.abort();
+        error_mock.abort();
     }
 }
