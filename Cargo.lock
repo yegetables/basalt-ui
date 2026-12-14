@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "basalt-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "basalt-core",
  "basalt-engines",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "basalt-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "basalt-engines"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "basalt-core",
  "basalt-platform",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "basalt-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "basalt-hub"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "basalt-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "log",
  "parking_lot",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "basalt-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "basalt-core",
  "gpui-pre",
