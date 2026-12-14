@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not read [workspace.package] version from Cargo.toml"
+          }
+          $expected = $Matches[1]
+          if ($version -ne $expected) {
+            throw "Tag $tag does not match Cargo.toml version $expected"
+          }
+          Write-Host "Tag $tag matches Cargo.toml version $expected"
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Package portable archive
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package-portable.ps1 -Release
+
+      - name: Build MSI installer
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package-msi.ps1 -Release
+
+      - name: Write SHA-256 checksum files
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          $assets = @(
+            "basalt-ui-v$version-windows-x64-portable.zip",
+            "basalt-ui-v$version-windows-x64.msi"
+          )
+          foreach ($name in $assets) {
+            $path = Join-Path 'dist' $name
+            if (-not (Test-Path $path)) { throw "Missing $path" }
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name" | Set-Content -Path "$path.sha256" -Encoding ascii
+            Get-Content "$path.sha256"
+          }
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          $assets = @(
+            "dist/basalt-ui-v$version-windows-x64-portable.zip",
+            "dist/basalt-ui-v$version-windows-x64-portable.zip.sha256",
+            "dist/basalt-ui-v$version-windows-x64.msi",
+            "dist/basalt-ui-v$version-windows-x64.msi.sha256"
+          )
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $text = Get-Content CHANGELOG.md -Raw
+          $m = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($version))\].*?(?=^## \[|\z)")
+          if ($m.Success) {
+            [IO.File]::WriteAllText($notes, ($m.Value.Trim() + "`n"))
+            gh release create $tag @assets --verify-tag --title "Basalt UI $tag" --notes-file $notes
+          } else {
+            gh release create $tag @assets --verify-tag --title "Basalt UI $tag" --generate-notes
+          }

@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="Basalt UI"
+    Language="1033"
+    Version="$(var.Version)"
+    Manufacturer="yegetables"
+    UpgradeCode="D4A6B999-E39F-4416-BD1B-84068FB1A1A7">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Basalt UI is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Basalt UI" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Basalt UI" />
+      </Directory>
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="BasaltUiExe" Guid="AEA84A1A-475B-4E21-8E7E-F95074FB0CB5" Win64="yes">
+        <File Id="BasaltUiExe" Name="basalt-ui.exe" Source="$(var.ExePath)" />
+        <RegistryValue Root="HKCU" Key="Software\Basalt UI" Name="basalt-ui.exe" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+      </Component>
+      <Component Id="ReadmeEn" Guid="51010AA7-882E-4CFE-A2F5-F93B6B61293C" Win64="yes">
+        <File Id="ReadmeEnFile" Name="README.md" Source="$(var.SourceDir)\README.md" />
+        <RegistryValue Root="HKCU" Key="Software\Basalt UI" Name="README.md" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeZh" Guid="D71D5B95-6C5D-487E-B806-92558510EC66" Win64="yes">
+        <File Id="ReadmeZhFile" Name="README.zh-CN.md" Source="$(var.SourceDir)\README.zh-CN.md" />
+        <RegistryValue Root="HKCU" Key="Software\Basalt UI" Name="README.zh-CN.md" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile" Guid="69468FB5-7966-4717-B88F-34069846BB80" Win64="yes">
+        <File Id="LicenseFile" Name="LICENSE" Source="$(var.SourceDir)\LICENSE" />
+        <RegistryValue Root="HKCU" Key="Software\Basalt UI" Name="LICENSE" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ProgramsFolder">
+      <Component Id="ProgramsFolderCleanup" Guid="40B859D8-D806-4535-BED5-88EA1A6EEDD4" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Basalt UI" Name="programs_folder" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveProgramsFolder" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="7F3C2E9A-6B4D-4F8E-A1C2-9D0E5B6A7C8D" Win64="yes">
+        <Shortcut
+          Id="BasaltUiShortcut"
+          Name="Basalt UI"
+          Description="Native local LLM desktop app"
+          Target="[INSTALLFOLDER]basalt-ui.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Basalt UI" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="MainFeature" Title="Basalt UI" Level="1">
+      <ComponentRef Id="BasaltUiExe" />
+      <ComponentRef Id="ReadmeEn" />
+      <ComponentRef Id="ReadmeZh" />
+      <ComponentRef Id="LicenseFile" />
+      <ComponentRef Id="ProgramsFolderCleanup" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Product>
+</Wix>

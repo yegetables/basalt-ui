@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to Basalt UI are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-15
+
+### Added
+
+- Native GPU-rendered desktop app built with pure Rust and GPUI (no WebView), modeled after Arke's Windows 10/11 visual system, with Light / Dark / Charcoal themes, UI scaling, and bilingual `zh-CN` / `en` localization.
+- Basalt inference engine integration: engine discovery and one-click setup, `basalt_config.json` v2 generation, KV cache tuning (`fp16` / `int8` / `nvfp4`), MTP, vision toggle, per-model `.launch.json` profiles and launch presets, quote-aware custom launch arguments, live engine logs, and background hardware telemetry tiles/sparklines.
+- Fixed local OpenAI Chat compatible gateway on `127.0.0.1:15554` (`/v1/models`, `/v1/chat/completions` with SSE streaming, `/health`), optional named Bearer API keys, configurable bind host (including LAN access with LAN-aware Base URLs), and per-request telemetry with reproducible JSON export.
+- Built-in chat view: multi-session sidebar, live model filter, streaming replies with collapsible reasoning block, image attachments, and a multi-line composer (`Enter` inserts a newline, `Ctrl+Enter` sends).
+- Settings: in-app self-update (manual check, daily automatic check toggle, automatic download and in-place replacement of the running executable with seamless engine handoff; honors GitHub mirror / `gh` CLI preferences; failure notices with a release-page link) and an About card (version, project and release links).
+- Model Hub and download manager: HF Mirror (default) / Hugging Face / ModelScope search, direct repo/URL input, README preview, multi-file selection, pre-download VRAM/RAM fit estimation, resumable SHA-256 verified downloads, persistent tasks (`profile/downloads.json`) with pause / resume / cancel, and external-downloader drop-in detection.
+- Engine maintenance: Basalt release updater (gh CLI preferred, HTTPS fallback) with seamless restart handoff via `runtime.json`, CLI toolchain detection and downloader, Python venv/dependency installer (uv-first), and a Basalt config editor.
+- Gateway Monitor page: request KPIs, request / token / decode-speed charts, filterable request table, JSON export, OpenAI connect guide, and engine logs.
+- Windows x64 distribution: portable ZIP (`basalt-ui-v<version>-windows-x64-portable.zip`, a single executable plus docs) and a per-user MSI installer (`basalt-ui-v<version>-windows-x64.msi`, installed to `%LOCALAPPDATA%\Programs\Basalt UI` with a Start Menu shortcut, no admin rights); user state lives in sibling `profile/` and `data/` folders preserved across in-place upgrades. Optional system tray and login startup.
+- Bilingual documentation: README, AGENTS, DESIGN, and ARCHITECTURE with `docs/zh-CN` mirrors; Apache-2.0 license.
+- GitHub Actions CI (format, clippy, tests, docs) and a tag-triggered (`v*`) release workflow that verifies the tag against `Cargo.toml`, builds the portable archive and MSI installer, and publishes the GitHub Release with SHA-256 checksums.
+- Development builds automatically stamp and increment `<version>-dev.<n>` (shown in Settings → About and used for self-update checks; a dev build updates to the matching official release), while `-Release` packaging scripts and the release workflow embed the plain official `<version>`.
+
+[Unreleased]: https://github.com/yegetables/basalt-ui/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/yegetables/basalt-ui/releases/tag/v0.1.0

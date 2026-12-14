@@ -1,0 +1,8 @@
+too-many-arguments-threshold = 8
+
+# Prefer parking_lot locks (no lock poisoning, smaller, faster)
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "use parking_lot::Mutex (no poisoning)" },
+    { path = "std::sync::RwLock", reason = "use parking_lot::RwLock (no poisoning)" },
+    { path = "std::sync::Condvar", reason = "use parking_lot::Condvar (no poisoning)" },
+]

@@ -1,0 +1,28 @@
+# 版本变更日志
+
+本文件记录 Basalt UI 的重要变更。
+
+格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/spec/v2.0.0.html)。
+
+## [未发布]
+
+## [0.1.0] - 2026-12-15
+
+### 新增
+
+- 原生 GPU 渲染桌面端：纯 Rust + GPUI 构建（无 WebView），参考 Arke 的 Windows 10/11 视觉体系，支持浅色 / 深色 / 深灰主题、界面缩放与中英双语（`zh-CN` / `en`）本地化。
+- Basalt 推理引擎集成：引擎发现与一键就绪、`basalt_config.json` v2 生成、KV 缓存调优（`fp16` / `int8` / `nvfp4`）、MTP、视觉开关、每模型 `.launch.json` 配置与启动预设、引号感知的自定义启动参数、实时引擎日志，以及后台硬件遥测磁贴/迷你折线图。
+- 固定本机 OpenAI Chat 兼容网关，默认监听 `127.0.0.1:15554`（`/v1/models`、支持 SSE 流式的 `/v1/chat/completions`、`/health`），支持可选的命名 Bearer API Key、可配置监听地址（含局域网访问与局域网感知 Base URL），以及逐请求遥测与可复现 JSON 导出。
+- 内置对话页：多会话侧栏、实时模型筛选、带可折叠推理块的流式回复、图片附件，以及多行输入框（`Enter` 换行，`Ctrl+Enter` 发送）。
+- 设置页：应用内自更新（手动检查更新、每日自动检测开关、自动下载并原地替换运行中的程序并无缝交接引擎；沿用 GitHub 下载镜像 / `gh` CLI 偏好设置；失败时提示并提供发布页跳转）以及「关于」卡片（版本号、项目与发布页链接）。
+- 模型中心与下载管理：HF Mirror（默认）/ Hugging Face / ModelScope 检索、仓库 ID / URL 直达、README 预览、多文件勾选、下载前显存/内存适配估算、断点续传与 SHA-256 校验下载、持久化任务（`profile/downloads.json`）支持暂停 / 继续 / 取消，以及外部下载器投喂检测。
+- 引擎维护：Basalt 发行版更新器（gh CLI 优先，HTTPS 回退）与基于 `runtime.json` 的无缝重启交接、CLI 工具链探测与下载器、Python venv/依赖安装器（uv 优先），以及 Basalt 配置编辑器。
+- 网关监控页：请求 KPI、请求量 / Token / 解码速度图表、可筛选请求表、JSON 导出、OpenAI 接入指引与引擎日志。
+- Windows x64 分发：绿色便携包（`basalt-ui-v<版本>-windows-x64-portable.zip`，仅含单个可执行文件与说明文档）与按用户安装的 MSI 安装包（`basalt-ui-v<版本>-windows-x64.msi`，安装到 `%LOCALAPPDATA%\Programs\Basalt UI`，附带开始菜单快捷方式，无需管理员权限）；用户状态存放在同级 `profile/` 与 `data/` 目录，覆盖升级时原样保留。支持可选的系统托盘与开机登录启动。
+- 双语文档：README、AGENTS、DESIGN、ARCHITECTURE 及其 `docs/zh-CN` 镜像；Apache-2.0 许可。
+- GitHub Actions CI（格式检查、clippy、测试、文档）与推送 `v*` 标签触发的发布工作流：校验标签与 `Cargo.toml` 版本一致、构建便携压缩包与 MSI 安装包并发布 GitHub Release（附 SHA-256 校验文件）。
+- 开发构建自动打上并递增 `<版本>-dev.<n>`（显示在设置 → 关于并用于自更新判断；同 base 的开发版可更新到正式版），而 `-Release` 打包脚本与发布工作流嵌入纯正式 `<版本>` 版本号。
+
+[未发布]: https://github.com/yegetables/basalt-ui/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/yegetables/basalt-ui/releases/tag/v0.1.0

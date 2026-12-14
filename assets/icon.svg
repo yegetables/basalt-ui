@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Windows 11 底座外阴影 -->
+    <filter id="app-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="24" stdDeviation="28" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+
+    <!-- 中心橙色核心的发光效果 -->
+    <filter id="core-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="0" stdDeviation="22" flood-color="#f97316" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- GPUI 深色底座渐变 -->
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e222b"/>
+      <stop offset="100%" stop-color="#111318"/>
+    </linearGradient>
+
+    <!-- GPUI 经典的微弱高光描边 -->
+    <linearGradient id="border-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.02"/>
+    </linearGradient>
+
+    <!-- 底座中心环境暖光 -->
+    <radialGradient id="ambient-glow" cx="50%" cy="50%" r="45%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#ea580c" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 外围玄武岩六边形渐变 -->
+    <linearGradient id="stone-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#434c59"/>
+      <stop offset="100%" stop-color="#282e37"/>
+    </linearGradient>
+
+    <!-- 外围六边形边缘微高光 -->
+    <linearGradient id="stone-stroke" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.25"/>
+    </linearGradient>
+
+    <!-- 中心 Rust 橙色六边形渐变 -->
+    <linearGradient id="core-grad" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="45%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+
+    <!-- 单个六边形几何定义 (尖顶朝上, 半径 R=96) -->
+    <polygon id="hex" points="0,-96 83.14,-48 83.14,48 0,96 -83.14,48 -83.14,-48"/>
+  </defs>
+
+  <!-- 1. Windows 11 圆角矩形底座 -->
+  <g filter="url(#app-shadow)">
+    <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg-grad)"/>
+    <!-- 中心环境光晕 -->
+    <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#ambient-glow)"/>
+    <!-- GPUI 内描边 -->
+    <rect x="65.5" y="65.5" width="893" height="893" rx="198.5" fill="none" stroke="url(#border-grad)" stroke-width="3"/>
+  </g>
+
+  <!-- 2. 外围 6 个深色玄武岩六边形 -->
+  <g fill="url(#stone-grad)" stroke="url(#stone-stroke)" stroke-width="2.5" stroke-linejoin="round">
+    <!-- 左上 -->
+    <use href="#hex" transform="translate(420, 352.65)"/>
+    <!-- 右上 -->
+    <use href="#hex" transform="translate(604, 352.65)"/>
+    <!-- 左侧 -->
+    <use href="#hex" transform="translate(328, 512)"/>
+    <!-- 右侧 -->
+    <use href="#hex" transform="translate(696, 512)"/>
+    <!-- 左下 -->
+    <use href="#hex" transform="translate(420, 671.35)"/>
+    <!-- 右下 -->
+    <use href="#hex" transform="translate(604, 671.35)"/>
+  </g>
+
+  <!-- 3. 中心橙色核心六边形 -->
+  <g filter="url(#core-glow)">
+    <use href="#hex" transform="translate(512, 512)"
+         fill="url(#core-grad)"
+         stroke="#fdba74"
+         stroke-opacity="0.45"
+         stroke-width="2.5"
+         stroke-linejoin="round"/>
+  </g>
+</svg>

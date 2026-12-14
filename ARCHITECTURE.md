@@ -1,0 +1,65 @@
+# Basalt UI — Architecture
+
+**English** | [简体中文](docs/zh-CN/ARCHITECTURE.md)
+
+Basalt UI is structured as a layered Rust workspace. Crates are added **only when a feature needs them**—no empty speculative shells.
+
+## 1. Crate Map & Dependency Direction
+
+Dependencies strictly flow **downward** in this table. Nothing depends on `basalt-app`, and only `basalt-ui` and `basalt-app` depend on `gpui`.
+
+| Crate | Responsibility | Depends on |
+| --- | --- | --- |
+| `basalt-core` | Pure domain types: hardware facts, model metadata, VRAM estimation, settings, launch presets (`presets.json`), `.launch.json` schema & validation | *(none)* |
+| `basalt-platform` | OS-specific integration behind neutral types: portable-first `profile/` & `data/` directory resolution (with OS read-only fallback), Job Objects (no zombie engine processes), NVML/GPU & hardware telemetry probing, system tray & login-startup registration, native picker dialogs, local network interface enumeration & LAN-aware endpoint URLs, wall-clock formatting | `basalt-core` |
+| `basalt-ui` | GPUI design system: `theme` tokens, reusable `RenderOnce` components, Argus-style telemetry widgets (`metrics`), editable text fields (`text_input`) | `basalt-core` |
+| `basalt-engines` | Pure-describer `Engine` contract + **Basalt** first-class adapter + process supervisor, health polling, log tailing; `basalt_config.json` v2 generation, quote-aware custom launch arguments, Python venv/dependency installer (uv-first), CLI toolchain detection & streaming downloader, Basalt release updater (gh CLI preferred, HTTPS fallback), Basalt UI self-updater (GitHub Releases check with timeouts, mirror-aware staged download, SHA-256 verification); extensible to `llama.cpp` etc. later | `basalt-core`, `basalt-platform` |
+| `basalt-gateway` | Local HTTP API server on `127.0.0.1:15554` (default): OpenAI Chat compatible `/v1/models` and `/v1/chat/completions` (streaming SSE), `/health` probe, Bearer API-key auth & per-request telemetry with JSON export; plus a background HTTP client (model discovery, streaming chat, image attachments) used by the built-in chat | `basalt-core`, `basalt-engines` |
+| `basalt-hub` | HF Mirror (default) / Hugging Face / ModelScope model search, header-only VRAM pre-check, resumable SHA-256-verified downloads, persistent download manager with external-drop detection | `basalt-core` |
+| `basalt-app` | Desktop application shell: GPUI windows, sidebar navigation, view state, background task coordination, binary entrypoint; built-in chat, gateway monitor, model hub, Basalt config editor & settings views (including app self-update and About) | all of the above |
+
+`basalt-app` is structured as a library (`basalt_app`) plus a thin `main.rs` calling `basalt_app::run()`, so integration tests can exercise application logic directly.
+
+## 2. Key Architectural Decisions
+
+### Pure-Describer Engine Contract
+An inference engine adapter does **not** own processes, ports, or global state:
+- `describe()` — returns engine id, version, backend, and executable metadata (no side effects).
+- `capabilities()` — declares supported model formats and hardware compatibility; only a proven structural `No(reason)` blocks launch.
+- `launch(prepared, profile, hw, port) -> LaunchSpec` — builds exact executable, args, and env vars for a caller-assigned port.
+- `health()` / `stop()` — declares readiness probe and graceful shutdown plan.
+
+A single `Supervisor` owns the child process (inside a Windows Job Object so closing Basalt UI never leaves orphaned GPU processes), captures stdout/stderr verbatim, and streams status updates to the UI.
+
+### Per-Model Launch Profiles & Portable Directory Layout
+- Release archives contain only program binaries/docs—never `profile/` or `data/`—so extracting a new version over an existing folder preserves user state automatically.
+- Portable root resolution: `BASALT_UI_HOME` env override → writable `<exe_dir>` (default) → `%LOCALAPPDATA%\BasaltUI` fallback if read-only.
+- `<root>/profile/`: cross-version user configuration (`settings.json`, `presets.json`, `downloads.json`, `params/<model_id>.launch.json`, and user-edited `configs/`, never modifying the model folder itself).
+- `<root>/data/`: mutable runtime assets (`engines/`, `models/`, `logs/`, `tools/` with optional helpers `uv.exe` & `hfd.sh`, plus `runtime.json` engine-lease handoff).
+- `.launch.json` profiles are versioned (`schemaVersion: 1`), `deny_unknown_fields`, and validated on load. Omitted fields fall back to hardware-aware defaults; explicit user values always win.
+
+### Fixed Local OpenAI Chat Gateway
+- Default bind: `127.0.0.1:15554` (loopback only by default; configurable in Settings, e.g. `0.0.0.0` for LAN access with LAN-aware Base URLs built from local network interfaces).
+- Endpoints: `GET /v1/models` and `POST /v1/chat/completions` (non-streaming and SSE streaming) forwarded to the active Basalt instance; `/health` stays unauthenticated for local probes.
+- Clients (Cherry Studio, Chatbox, Open WebUI, IDE plugins) configure one stable URL (`http://127.0.0.1:15554/v1`) regardless of model switches.
+- Optional Bearer API-key auth: named keys are managed in Settings; when enabled, requests without a valid key are rejected.
+- Every request is recorded as reproducible telemetry (endpoint snapshot, token counts, TTFT / decode speed) and exported as JSON for the built-in monitor page.
+
+### Threading & Responsiveness
+- **GPUI foreground**: rendering and user input only.
+- **Background workers / Tokio runtime**: all file I/O, HTTP calls, downloads, SHA-256 hashing, hardware/NVML polling, and engine supervision.
+- Communication uses typed channels/events so slow disks, offline mirrors, or loading a 20 GB model never stutter the window.
+
+## 3. Capabilities & Roadmap
+
+Current capabilities:
+
+- **Foundations**: `AGENTS.md`, `DESIGN.md`, `ARCHITECTURE.md`, `.gitignore`, `rustfmt.toml`, `clippy.toml`.
+- **Desktop shell**: Workspace (`core`, `platform`, `ui`, `app`), Arke-style GPUI window with custom chrome, sidebar navigation, Light/Dark/Charcoal theme switching, bilingual UI (`zh-CN` / `en`).
+- **Hardware & Basalt engine loop**: GPU/VRAM detection, Basalt engine discovery/setup, local model import (`.basalt` / `.gguf`), one-click start/stop, live logs, `.launch.json` persistence.
+- **Telemetry & custom-args launcher**: live hardware telemetry tiles/sparklines in the workbench, quote-aware custom launch arguments, live engine logs.
+- **OpenAI Chat gateway & built-in chat**: fixed `127.0.0.1:15554` OpenAI Chat gateway + built-in chat view (multi-session, streaming, reasoning block, image attachments, multi-line composer with `Enter` newline / `Ctrl+Enter` send) + client connect guide.
+- **Model Hub & Windows release packaging**: HF Mirror (default) / Hugging Face / ModelScope discovery, pre-download VRAM fit check, resumable SHA-256 verified downloads, persistent download manager, portable ZIP packaging (in-place overwrite upgrade preserving `profile/` and `data/`), and a per-user MSI installer.
+- **Hardening & maintenance**: Basalt engine release updater with seamless restart handoff, Basalt UI self-updater (daily auto-check, auto download & in-place replace, release-page fallback link), CLI toolchain detection/downloader, Python venv installer (uv-first), system tray & login startup, named Bearer API keys, gateway telemetry + Monitor page, Basalt config editor, and an About card.
+
+*(Future work: multi-instance routing, built-in benchmarking, `llama.cpp` and additional engine adapters.)*

@@ -1,0 +1,67 @@
+# Basalt UI — 系统架构与路线图
+
+[English](../../ARCHITECTURE.md) | **简体中文**
+
+Basalt UI 采用分层 Rust Workspace 架构。**每个 crate 仅在对应功能真正需要时才创建**，不提前堆砌空壳模块。
+
+> 注：根目录英文版 [ARCHITECTURE.md](../../ARCHITECTURE.md) 为架构权威基准，变更时须同步更新中英文两份文档。
+
+## 1. Crate 分层与单向依赖
+
+依赖关系严格**自下而上禁止反向引用**（只能依赖上方的 crate）。任何 crate 都不依赖 `basalt-app`，且只有 `basalt-ui` 和 `basalt-app` 允许依赖 `gpui`。
+
+| Crate | 核心职责 | 依赖 |
+| --- | --- | --- |
+| `basalt-core` | 纯领域模型：硬件事实、模型元数据、显存估算、应用设置、启动预设（`presets.json`）、`.launch.json` 结构与校验 | *（无）* |
+| `basalt-platform` | 操作系统集成（隐藏在平台无关类型后）：便携优先的 `profile/` 与 `data/` 目录解析（只读目录时自动回退系统用户目录）、Job Object（防止引擎僵尸进程）、NVML/显卡与硬件遥测探测、系统托盘与开机登录启动注册、原生选择器对话框、本机网络接口枚举与局域网感知端点 URL、本地时间格式化 | `basalt-core` |
+| `basalt-ui` | GPUI 设计系统：`theme` Token、可复用 `RenderOnce` 控件、Argus 风格遥测组件（`metrics`）与可编辑文本框（`text_input`） | `basalt-core` |
+| `basalt-engines` | 纯描述式 `Engine` 契约 + **Basalt** 一等公民适配器 + 进程监管、健康轮询、日志采集；`basalt_config.json` v2 生成、引号感知的自定义启动参数、Python venv/依赖安装（uv 优先）、CLI 工具链探测与流式下载器、Basalt 发行版更新器（gh CLI 优先，HTTPS 回退）、Basalt UI 自更新器（GitHub Releases 检测带超时、镜像感知的分阶段下载、SHA-256 校验）；预留 `llama.cpp` 等后续扩展 | `basalt-core`、`basalt-platform` |
+| `basalt-gateway` | 本机 HTTP API 服务，默认绑定 `127.0.0.1:15554`：OpenAI Chat 兼容 `/v1/models` 与 `/v1/chat/completions`（支持流式 SSE）、`/health` 探活、Bearer API Key 鉴权与逐请求遥测（JSON 导出）；另含后台 HTTP 客户端（模型发现、流式对话、图片附件），供内置对话页使用 | `basalt-core`、`basalt-engines` |
+| `basalt-hub` | HF Mirror（默认）/ Hugging Face / ModelScope 模型检索、仅读文件头的显存预检、断点续传与 SHA-256 校验下载、持久化下载管理与外部投喂检测 | `basalt-core` |
+| `basalt-app` | 桌面应用主程序：GPUI 窗口、侧边栏导航、视图状态、后台任务调度与可执行入口；内置对话页、网关监控页、模型中心、Basalt 配置编辑器与设置页（含软件自更新与关于） | 以上全部 |
+
+`basalt-app` 拆分为库（`basalt_app`）+ 极薄的 `main.rs`（仅调用 `basalt_app::run()`），便于集成测试直接覆盖应用逻辑。
+
+## 2. 关键架构决策
+
+### 纯描述式 Engine 契约
+推理引擎适配器**不持有进程、端口或全局状态**，只负责回答清晰的问题：
+- `describe()` — 返回引擎标识、版本、后端与可执行文件元数据（无副作用）。
+- `capabilities()` — 声明支持的模型格式与硬件兼容性；仅已证实的结构性 `No(reason)` 才会阻断启动。
+- `launch(prepared, profile, hw, port) -> LaunchSpec` — 按调用方分配的端口，生成精确的可执行路径、参数列表和环境变量。
+- `health()` / `stop()` — 声明就绪检查方式与优雅停止方案。
+
+由统一的 `Supervisor` 负责在 Windows Job Object 中拉起子进程（关闭 Basalt UI 时确保彻底清理子进程，不残留显存占用）、原样捕获 stdout/stderr，并将状态事件推给 UI。
+
+### 便携目录布局与每模型启动参数（`.launch.json`）
+- 发布压缩包只包含程序文件与说明文档，**绝不包含 `profile/` 或 `data/`**，因此用户将新版直接解压覆盖到旧目录即可完成升级，配置与数据自动保留。
+- 便携根目录解析优先级：`BASALT_UI_HOME` 环境变量 → 可写的 `<exe 所在目录>`（默认） → 仅当程序目录只读时回退 `%LOCALAPPDATA%\BasaltUI`。
+- `<root>/profile/`：跨版本用户配置目录（`settings.json`、`presets.json`、`downloads.json`、`params/<model_id>.launch.json` 与用户编辑的 `configs/`，永不修改模型文件所在目录）。
+- `<root>/data/`：可变运行数据目录（`engines/`、`models/`、`logs/`、`tools/`（可选工具 `uv.exe` 与 `hfd.sh`）以及 `runtime.json` 引擎租约交接）。
+- `.launch.json` 带版本号（`schemaVersion: 1`）、启用 `deny_unknown_fields` 并在加载时严格校验；缺省字段回退硬件默认推荐值，用户显式填写的字段永远优先。
+
+### 固定本机 OpenAI Chat 网关
+- 默认监听：`127.0.0.1:15554`（默认仅本机回环；可在设置中调整端口，例如设为 `0.0.0.0` 供局域网访问，界面会基于本机网络接口生成局域网 Base URL）。
+- 接口范围：`GET /v1/models` 与 `POST /v1/chat/completions`（支持非流式与流式 SSE），转发至当前运行的 Basalt 实例；`/health` 始终免鉴权以便本机探活。
+- 外部软件（Cherry Studio、Chatbox、Open WebUI、编辑器插件）只需配置一次固定地址 `http://127.0.0.1:15554/v1`，切换模型无需改端口。
+- 可选 Bearer API Key 鉴权：命名密钥在设置中管理，开启后未携带有效密钥的请求一律拒绝。
+- 每次请求记录可复现遥测（端点快照、Token 计数、TTFT / 解码速度），可导出 JSON 供内置监控页使用。
+
+### 线程模型与流畅度保障
+- **GPUI 前台线程**：只做渲染与用户输入响应。
+- **后台工作线程 / Tokio 运行时**：承载所有文件读写、HTTP 请求、下载、SHA-256 校验、硬件/NVML 轮询与引擎进程监管。
+- 前后台通过类型化通道/事件通信，确保慢速磁盘、离线网络或加载几十 GB 模型时窗口依然丝滑。
+
+## 3. 已实现能力与路线图
+
+当前已实现：
+
+- **规范与地基**：`README`、`AGENTS`、`DESIGN`、`ARCHITECTURE`（中英双语）、`.gitignore`、`rustfmt.toml`、`clippy.toml`。
+- **桌面外壳**：Workspace（`core`、`platform`、`ui`、`app`），Arke 风格 GPUI 原生窗口（自定义标题栏、侧边栏导航、浅/深/深灰主题切换、中英双语界面）。
+- **硬件识别与 Basalt 引擎闭环**：GPU/显存检测、Basalt 引擎发现/就绪、本地模型导入（`.basalt` / `.gguf`）、一键启停、实时日志与 `.launch.json` 持久化。
+- **遥测条与自定义参数启动器**：工作台实时硬件遥测磁贴/迷你折线图、引号感知的自定义启动参数、实时引擎日志。
+- **OpenAI Chat 网关与内置对话**：固定 `127.0.0.1:15554` 网关 + 内置对话页（多会话、流式输出、推理块、图片附件、多行输入框：`Enter` 换行 / `Ctrl+Enter` 发送）+ 客户端接入指引。
+- **模型中心与 Windows 发布打包**：HF Mirror（默认）/ Hugging Face / ModelScope 检索、下载前显存预检、断点续传与 SHA-256 校验、持久化下载管理、绿色便携 ZIP 打包（支持覆盖更新并完整保留 `profile/` 与 `data/`），以及按用户安装的 MSI 安装包。
+- **加固与维护**：Basalt 引擎发行版更新器与无缝重启交接、Basalt UI 自更新器（每日自动检测、自动下载并原地替换、失败回退发布页链接）、CLI 工具链探测/下载器、Python venv 安装器（uv 优先）、系统托盘与开机登录启动、命名 Bearer API Key 鉴权、网关遥测与监控页、Basalt 配置编辑器与「关于」卡片。
+
+*（后续规划：多实例并行路由、内建测速基准、`llama.cpp` 及其他引擎适配器。）*

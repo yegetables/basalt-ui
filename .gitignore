@@ -1,0 +1,43 @@
+# Build outputs
+/target/
+/dist/
+
+# Runtime user state (portable profile/ and data/ beside the executable)
+/profile/
+/data/
+
+# Local development build counter (reset when Cargo version changes)
+.dev-build.json
+
+# Local private AI / developer rules (never commit personal paths or machine quirks)
+AGENTS.local.md
+CLAUDE.local.md
+.agents/skills/local-model-offload/
+
+# Logs and local scratch
+*.log
+/tmp/
+
+# Secrets, signing keys, and environment files
+/secrets/
+*.key
+*.key.password.txt
+*.pem
+*.pfx
+.env
+.env.*
+
+# Models, engine packs, and diagnostics archives (large local binaries)
+*.basalt
+*.gguf
+*.safetensors
+*.bin
+basalt-diagnostics-*.zip
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.codegraph/
