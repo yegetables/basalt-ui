@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Manual "Check for updates" no longer starts a download automatically; only the scheduled daily automatic check installs automatically when the auto-download toggle is enabled.
 - Windows update ZIP extraction (self-update and Basalt engine updater) now passes `Expand-Archive` paths through environment variables instead of `$args`, fixing empty `LiteralPath` failures.
+- Basalt engine update checking/downloading now prefers `browser_download_url` for REST API fallback responses (so the metadata JSON URL is not saved as the archive), reads `html_url` correctly, and applies bounded timeouts to `gh`/HTTP calls.
 
 ## [0.1.0] - 2026-12-15
 

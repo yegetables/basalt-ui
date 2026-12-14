@@ -354,8 +354,8 @@ fn parse_app_release_json(
         .unwrap_or_default()
         .to_owned();
     let html_url = value
-        .get("url")
-        .or_else(|| value.get("html_url"))
+        .get("html_url")
+        .or_else(|| value.get("url"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();

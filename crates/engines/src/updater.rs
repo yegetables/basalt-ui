@@ -16,7 +16,8 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,6 +26,18 @@ use crate::python_env::resolve_basalt_root;
 
 /// Upstream GitHub repository hosting official Basalt releases.
 pub const BASALT_REPO: &str = "jesdga95/basalt";
+
+/// Maximum time allowed for a single `gh` CLI metadata call.
+const GH_METADATA_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Maximum time allowed for `gh release download`.
+const GH_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// Maximum time allowed for a GitHub API metadata request.
+const HTTP_API_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum time allowed for downloading a release archive over HTTPS.
+const HTTP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Transport channel used to query/download a GitHub release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,8 +498,7 @@ fn fetch_latest_via_gh() -> Result<BasaltReleaseInfo, String> {
         "tagName,name,publishedAt,url,assets",
     ]);
     hide_console_window(&mut cmd);
-    let output = cmd
-        .output()
+    let output = run_command_with_timeout(&mut cmd, GH_METADATA_TIMEOUT)
         .map_err(|e| format!("failed to run gh CLI: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -506,6 +518,8 @@ fn fetch_latest_via_http() -> Result<BasaltReleaseInfo, String> {
     let body: Value = rt.block_on(async {
         let client = reqwest::Client::builder()
             .user_agent("basalt-ui-updater/0.1")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(HTTP_API_TIMEOUT)
             .build()
             .map_err(|e| format!("http client build failed: {e}"))?;
         let resp = client
@@ -513,7 +527,13 @@ fn fetch_latest_via_http() -> Result<BasaltReleaseInfo, String> {
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
-            .map_err(|e| format!("GET {url} failed: {e}"))?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    format!("request timed out after {}s", HTTP_API_TIMEOUT.as_secs())
+                } else {
+                    format!("GET {url} failed: {e}")
+                }
+            })?;
         if !resp.status().is_success() {
             return Err(format!("GitHub API returned HTTP {}", resp.status()));
         }
@@ -549,8 +569,8 @@ fn parse_release_json(
         .unwrap_or_default()
         .to_owned();
     let html_url = value
-        .get("url")
-        .or_else(|| value.get("html_url"))
+        .get("html_url")
+        .or_else(|| value.get("url"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
@@ -575,9 +595,12 @@ fn parse_release_json(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    // REST API `url` is the api.github.com asset metadata endpoint (returns JSON unless
+    // `Accept: application/octet-stream` is sent); `browser_download_url` is the direct asset.
+    // `gh release view --json assets` exposes only `url`, which is already the download URL.
     let asset_url = matched
-        .get("url")
-        .or_else(|| matched.get("browser_download_url"))
+        .get("browser_download_url")
+        .or_else(|| matched.get("url"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
@@ -616,8 +639,7 @@ fn download_asset_via_gh(tag: &str, asset_name: &str, dest_dir: &Path) -> Result
     .arg(dest_dir)
     .arg("--clobber");
     hide_console_window(&mut cmd);
-    let output = cmd
-        .output()
+    let output = run_command_with_timeout(&mut cmd, GH_DOWNLOAD_TIMEOUT)
         .map_err(|e| format!("failed to run gh release download: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -634,13 +656,20 @@ fn download_asset_via_http(url: &str, dest_file: &Path) -> Result<(), String> {
     rt.block_on(async {
         let client = reqwest::Client::builder()
             .user_agent("basalt-ui-updater/0.1")
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(HTTP_DOWNLOAD_TIMEOUT)
             .build()
             .map_err(|e| format!("http client build failed: {e}"))?;
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("download request failed: {e}"))?;
+        let resp = client.get(url).send().await.map_err(|e| {
+            if e.is_timeout() {
+                format!(
+                    "download timed out after {}s",
+                    HTTP_DOWNLOAD_TIMEOUT.as_secs()
+                )
+            } else {
+                format!("download request failed: {e}")
+            }
+        })?;
         if !resp.status().is_success() {
             return Err(format!("download returned HTTP {}", resp.status()));
         }
@@ -831,6 +860,38 @@ fn locate_basalt_executable(install_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Runs a command with a bounded timeout and captures its output.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn command: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                return Err(format!("failed waiting for command: {err}"));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("failed to collect command output: {e}"))
+}
+
 #[cfg(windows)]
 fn hide_console_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -844,6 +905,32 @@ fn hide_console_window(_cmd: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_api_asset_prefers_browser_download_url() {
+        let value = serde_json::json!({
+            "tag_name": "v0.8.0",
+            "name": "Basalt 0.8.0",
+            "html_url": "https://github.com/jesdga95/basalt/releases/tag/v0.8.0",
+            "url": "https://api.github.com/repos/jesdga95/basalt/releases/1",
+            "assets": [{
+                "name": "basalt-v0.8.0-windows-x64.zip",
+                "url": "https://api.github.com/repos/jesdga95/basalt/releases/assets/1",
+                "browser_download_url": "https://github.com/jesdga95/basalt/releases/download/v0.8.0/asset.zip",
+                "size": 10
+            }]
+        });
+        let info = parse_release_json(&value, ReleaseTransport::HttpApi, "windows-x64.zip")
+            .expect("parse rest release");
+        assert_eq!(
+            info.asset_url,
+            "https://github.com/jesdga95/basalt/releases/download/v0.8.0/asset.zip"
+        );
+        assert_eq!(
+            info.html_url,
+            "https://github.com/jesdga95/basalt/releases/tag/v0.8.0"
+        );
+    }
 
     #[test]
     fn parses_semver_and_compares_versions() {

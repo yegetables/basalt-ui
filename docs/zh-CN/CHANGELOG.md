@@ -11,6 +11,7 @@
 
 - 手动点击「检查更新」不再自动开始下载；只有每天定时自动检测在开启自动下载开关时才会自动安装。
 - Windows 更新 ZIP 解压（软件自更新与 Basalt 引擎更新器）改用环境变量向 `Expand-Archive` 传递路径而非 `$args`，修复 `LiteralPath` 为空导致的解压失败。
+- Basalt 引擎更新检测/下载在 REST API 回退时优先使用 `browser_download_url`（避免把元数据 JSON URL 当压缩包保存）、正确读取 `html_url`，并为 `gh`/HTTP 调用增加超时限制。
 
 ## [0.1.0] - 2026-12-15
 
