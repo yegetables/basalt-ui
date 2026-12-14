@@ -14,12 +14,14 @@
 - 按状态最小化的 `/v1/models`：Ready 原样透传 Basalt 引擎响应，Idle/Failed 只列启用了自动加载默认的别名，Starting 只列正在加载的模型；不注入自定义 `x_basalt` 字段。
 - 空闲自动卸载 watchdog 默认 30 分钟（关闭 / 5 / 15 / 30 / 60），仅以完成的 `/v1/chat/completions` 为活动依据，有 in-flight 请求时绝不触发。
 - 设置页「API 模型」面板、工作台别名快捷编辑，以及“API 模型”说明面板（工作台顶部与设置页）：展示实时 `/v1/models` 输出、每个别名对应的模型文件、启动配置以及默认模型与实际运行模型的对比。
+- CLI 下载器（`hfd + aria2c`、`hf CLI`、ModelScope CLI）的外挂后台下载：生成的包装脚本在 UI 进程之外按源优先级回退执行，stdout/stderr 重定向到 `.basalt-download/download.log`，结束时原子写入 `.basalt-download/download.exit` 退出码标记；`profile/downloads.json` 记录进程身份（PID + 创建时间），重开的 UI 据此接管仍在运行的下载、自动校验关闭期间已完成的任务、将已退出但未完成的任务置为暂停，并在暂停/取消时终止整棵进程树。内置 HTTP 回退仍在 UI 进程内（退出即暂停，保留 `.part` 手动续下）。
 
 ### 修复
 
 - 手动点击「检查更新」不再自动开始下载；只有每天定时自动检测在开启自动下载开关时才会自动安装。
 - Windows 更新 ZIP 解压（软件自更新与 Basalt 引擎更新器）改用环境变量向 `Expand-Archive` 传递路径而非 `$args`，修复 `LiteralPath` 为空导致的解压失败。
 - Basalt 引擎更新检测/下载在 REST API 回退时优先使用 `browser_download_url`（避免把元数据 JSON URL 当压缩包保存）、正确读取 `html_url`，并为 `gh`/HTTP 调用增加超时限制。
+- 外部文件就绪检测忽略带 `.aria2` 控制文件或 `.part` 旁文件的产物，避免 aria2c 已按最终长度创建稀疏文件的未完成下载被提前校验；手动「检测文件」同样使用该规则。
 
 ## [0.1.0] - 2026-12-15
 

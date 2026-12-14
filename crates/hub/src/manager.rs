@@ -32,6 +32,20 @@ fn is_placeholder(path: &Path) -> bool {
         .is_some_and(|name| name == PLACEHOLDER_NAME)
 }
 
+/// Returns `true` when `candidate` still has a partial-download companion beside it.
+///
+/// aria2c (used by hfd) writes sparse files at their final logical length while downloading and
+/// keeps a `.aria2` control file until every piece is complete; the built-in HTTP downloader
+/// uses a `.part` sibling until the final rename. Either companion means the artifact is not
+/// ready even when its size already equals the expected size.
+fn has_incomplete_sidecar(candidate: &Path) -> bool {
+    let mut aria2 = candidate.as_os_str().to_os_string();
+    aria2.push(".aria2");
+    let mut part = candidate.as_os_str().to_os_string();
+    part.push(".part");
+    Path::new(&aria2).exists() || Path::new(&part).exists()
+}
+
 fn remove_file_quietly(path: &Path) {
     match fs::remove_file(path) {
         Ok(()) | Err(_) => {}
@@ -145,6 +159,29 @@ impl ExpectedFile {
     }
 }
 
+/// Runtime record of a detached CLI download process.
+///
+/// Stored inside [`DownloadTask`] while a detached downloader (hfd/aria2c, hf CLI, ...) is
+/// launched for the task. The running process writes its own log and exit-code files; the
+/// process identity (PID + OS creation time) lets a restarted UI adopt the run instead of
+/// starting a duplicate download.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DetachedRun {
+    /// PID of the detached wrapper process.
+    pub pid: u32,
+    /// Named Windows Job Object holding the whole detached process tree (empty when unavailable).
+    #[serde(default)]
+    pub job_name: String,
+    /// OS process creation time in unix milliseconds (0 when unavailable on this platform).
+    pub process_created_unix_ms: u64,
+    /// Log file receiving the detached process stdout/stderr.
+    pub log_file: PathBuf,
+    /// File where the wrapper writes its exit code when the downloader finishes.
+    pub exit_file: PathBuf,
+    /// Time the run was launched in unix milliseconds.
+    pub started_unix_ms: u64,
+}
+
 /// A single tracked download.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DownloadTask {
@@ -176,6 +213,9 @@ pub struct DownloadTask {
     pub error: Option<String>,
     /// Creation time in unix milliseconds.
     pub created_unix_ms: u64,
+    /// Detached CLI process currently responsible for this task, when applicable.
+    #[serde(default)]
+    pub run: Option<DetachedRun>,
 }
 
 impl DownloadTask {
@@ -199,6 +239,7 @@ impl DownloadTask {
             hash_detail: None,
             error: None,
             created_unix_ms: now_unix_ms(),
+            run: None,
         }
     }
 }
@@ -315,7 +356,11 @@ pub fn detect_external_files_ready(task: &DownloadTask) -> bool {
         let Some(path) = candidates
             .iter()
             .map(|candidate| (candidate, candidate.as_path()))
-            .find(|(candidate, _)| candidate.is_file() && !is_placeholder(candidate))
+            .find(|(candidate, _)| {
+                candidate.is_file()
+                    && !is_placeholder(candidate)
+                    && !has_incomplete_sidecar(candidate)
+            })
         else {
             return false;
         };
@@ -453,7 +498,41 @@ mod tests {
             hash_detail: None,
             error: None,
             created_unix_ms: now_unix_ms(),
+            run: None,
         }
+    }
+
+    #[test]
+    fn ignores_partial_sidecars_even_when_size_matches() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let dir =
+            prepare_task_directory(&temp.path().join("partial"), "org/partial").expect("prepare");
+        write_file(&dir.join("model.basalt"), &[7u8; 16]);
+        let task = task_in(
+            &dir,
+            vec![ExpectedFile {
+                filename: "model.basalt".to_string(),
+                size_bytes: Some(16),
+                expected_sha256: None,
+                download_url: "http://x/model.basalt".to_string(),
+            }],
+        );
+        assert!(detect_external_files_ready(&task), "clean file is ready");
+
+        write_file(&dir.join("model.basalt.aria2"), b"control");
+        assert!(
+            !detect_external_files_ready(&task),
+            "aria2c sparse file with control sidecar must not be ready"
+        );
+        fs::remove_file(dir.join("model.basalt.aria2")).expect("remove aria2 sidecar");
+
+        write_file(&dir.join("model.basalt.part"), b"partial");
+        assert!(
+            !detect_external_files_ready(&task),
+            "HTTP .part sibling must not be ready"
+        );
+        fs::remove_file(dir.join("model.basalt.part")).expect("remove part sidecar");
+        assert!(detect_external_files_ready(&task), "sidecars removed");
     }
 
     #[test]

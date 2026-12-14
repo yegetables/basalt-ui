@@ -14,12 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - State-aware minimal `/v1/models`: raw Basalt pass-through while Ready, only auto-load-enabled aliases while Idle/Failed, and only the loading model while Starting; no custom `x_basalt` fields.
 - Idle auto-unload watchdog defaulting to 30 minutes (Off / 5 / 15 / 30 / 60) driven only by completed `/v1/chat/completions` activity and never firing while requests are in flight.
 - Settings → API Models panel and Workbench alias quick-edit, plus an API Models help panel (Workbench header + Settings) showing the live `/v1/models` response and each alias's model file, launch config, and default versus actual running model.
+- Detached background model downloads for CLI downloaders (`hfd + aria2c`, `hf CLI`, ModelScope CLI): a generated multi-source fallback wrapper runs outside the UI process with stdout/stderr redirected to `.basalt-download/download.log` and an atomic `.basalt-download/download.exit` marker; `profile/downloads.json` stores process identity (PID + creation time), so a restarted UI adopts live runs, automatically verifies runs that finished while the app was closed, pauses dead incomplete runs, and terminates the whole process tree on pause/cancel. The built-in HTTP fallback stays in-process (pauses on exit and resumes manually from `.part`).
 
 ### Fixed
 
 - Manual "Check for updates" no longer starts a download automatically; only the scheduled daily automatic check installs automatically when the auto-download toggle is enabled.
 - Windows update ZIP extraction (self-update and Basalt engine updater) now passes `Expand-Archive` paths through environment variables instead of `$args`, fixing empty `LiteralPath` failures.
 - Basalt engine update checking/downloading now prefers `browser_download_url` for REST API fallback responses (so the metadata JSON URL is not saved as the archive), reads `html_url` correctly, and applies bounded timeouts to `gh`/HTTP calls.
+- External-file readiness detection now ignores artifacts with `.aria2` control or `.part` companion files, preventing in-progress aria2c sparse files (already allocated at final length) from being verified prematurely; the manual "check files" action uses the same sidecar-aware rule.
 
 ## [0.1.0] - 2026-12-15
 

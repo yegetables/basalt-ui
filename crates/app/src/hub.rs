@@ -17,20 +17,28 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use basalt_core::{DownloadSourceKind, DownloadSourcePref, resolve_repo_local_dir};
 use basalt_engines::toolchain::{
-    CliDownloadRequest, CliDownloadResult, PreferredDownloader, ToolchainReport,
-    plan_model_download, run_priority_cli_download,
+    CliDownloadRequest, CliDownloadResult, DetachedCliDownload, PreferredDownloader,
+    ToolchainReport, plan_model_download, prepare_detached_cli_download, run_priority_cli_download,
 };
 use basalt_hub::download::{DownloadProgress, DownloadStage, spawn_download_file};
 use basalt_hub::manager::{
-    DownloadStore, DownloadTask, DownloaderKind, ExpectedFile, HashCheckOutcome, HashVerifyState,
-    TaskStatus, cleanup_placeholder, detect_external_files_ready, new_task_id,
+    DetachedRun, DownloadStore, DownloadTask, DownloaderKind, ExpectedFile, HashCheckOutcome,
+    HashVerifyState, TaskStatus, cleanup_placeholder, detect_external_files_ready, new_task_id,
     prepare_task_directory, verify_task_hashes,
+};
+use basalt_hub::runs::{
+    RunDecision, cleanup_run_artifacts, read_log_tail, reconcile_task, run_dir, run_exit_path,
+    run_job_name, run_log_path, run_script_path,
 };
 use basalt_hub::search::{
     HubFile, HubModel, HubSort, HubSource, parse_direct_repo_input, repo_web_url,
     spawn_fetch_readme, spawn_list_repo_files, spawn_search_combined, spawn_search_models_sorted,
 };
 use basalt_platform::dialog::{open_url_in_browser, reveal_in_file_manager};
+use basalt_platform::job::{
+    process_creation_unix_ms, process_is_same, spawn_detached_command, terminate_job,
+    terminate_process_tree,
+};
 use basalt_ui::components::{
     Button, ButtonSize, ButtonVariant, Card, SegmentOption, segmented_track,
 };
@@ -167,10 +175,16 @@ impl HubPane {
 
         let store_path = basalt_platform::paths::downloads_file().ok();
         let mut store = store_path.as_deref().map_or_default(DownloadStore::load);
-        // Any task left in Downloading/Verifying from a prior app session becomes Paused on reload.
+        // Detached CLI runs are reconciled against their process/log/exit evidence by the poll
+        // loop; in-process transfers (built-in HTTP or legacy CLI) cannot survive an app exit, so
+        // their unfinished tasks become Paused and resume from their retained `.part` file.
         for task in &mut store.tasks {
             if matches!(task.status, TaskStatus::Downloading | TaskStatus::Verifying) {
-                task.status = TaskStatus::Paused;
+                task.status = if task.run.is_some() {
+                    TaskStatus::Downloading
+                } else {
+                    TaskStatus::Paused
+                };
             }
         }
 
@@ -349,6 +363,10 @@ impl HubPane {
                             dirty = true;
                         }
 
+                        if pane.poll_detached_runs(cx) {
+                            dirty = true;
+                        }
+
                         // Periodically check paused/queued tasks for externally dropped files.
                         pane.external_poll_ticks = pane.external_poll_ticks.wrapping_add(1);
                         if pane.external_poll_ticks.is_multiple_of(12) {
@@ -469,6 +487,8 @@ impl HubPane {
                 | HashVerifyState::Unavailable
                 | HashVerifyState::Pending => {
                     cleanup_placeholder(&task.local_dir);
+                    cleanup_run_artifacts(&task.local_dir);
+                    task.run = None;
                     task.status = TaskStatus::Completed;
                     task.error = None;
                     import_dir = Some(task.local_dir.clone());
@@ -482,6 +502,111 @@ impl HubPane {
                 self.completed_downloads.lock().extend(discovered);
             }
         }
+    }
+
+    /// Reconciles persisted detached CLI runs with live process/exit/artifact evidence.
+    ///
+    /// Runs on every hub tick so a restarted UI adopts still-running downloads, verifies
+    /// downloads that finished while the app was closed, and pauses dead incomplete runs.
+    fn poll_detached_runs(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut dirty = false;
+        let candidates: Vec<DownloadTask> = self
+            .store
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.run.is_some()
+                    && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused)
+            })
+            .cloned()
+            .collect();
+        for task in candidates {
+            let Some(run) = task.run.as_ref() else {
+                continue;
+            };
+            let alive = process_is_same(run.pid, run.process_created_unix_ms);
+            // A paused task with a dead process is left for the external-drop poller; only a
+            // still-running process (e.g. a failed job termination) should be adopted again.
+            if task.status == TaskStatus::Paused && !alive {
+                continue;
+            }
+            let Some(decision) = reconcile_task(&task, alive) else {
+                continue;
+            };
+            match decision {
+                RunDecision::Adopted => {
+                    if task.status != TaskStatus::Downloading
+                        && let Some(record) = self
+                            .store
+                            .tasks
+                            .iter_mut()
+                            .find(|record| record.id == task.id)
+                    {
+                        record.status = TaskStatus::Downloading;
+                        record.error = None;
+                        self.persist_store();
+                        dirty = true;
+                    }
+                    let logs = read_log_tail(&run.log_file, 8192, MAX_CLI_LOG_LINES);
+                    match self.active_cli.as_mut() {
+                        Some(cli) if cli.task_id == task.id => {
+                            cli.running = true;
+                            if cli.logs != logs {
+                                cli.logs = logs;
+                                dirty = true;
+                            }
+                        }
+                        _ => {
+                            self.active_cli = Some(ActiveCliRun {
+                                task_id: task.id.clone(),
+                                running: true,
+                                pausing: false,
+                                logs,
+                                cancel: Arc::new(AtomicBool::new(false)),
+                                fallback_file: None,
+                            });
+                            dirty = true;
+                        }
+                    }
+                }
+                RunDecision::Verify => {
+                    if self
+                        .active_cli
+                        .as_ref()
+                        .is_some_and(|cli| cli.task_id == task.id)
+                    {
+                        self.active_cli = None;
+                    }
+                    self.start_hash_verification(&task.id, cx);
+                    dirty = true;
+                }
+                RunDecision::Paused { exit_code } => {
+                    if self
+                        .active_cli
+                        .as_ref()
+                        .is_some_and(|cli| cli.task_id == task.id)
+                    {
+                        self.active_cli = None;
+                    }
+                    let last_line = read_log_tail(&run.log_file, 4096, 1).pop();
+                    let error = match exit_code {
+                        Some(0) => None,
+                        Some(code) => Some(match last_line {
+                            Some(line) => {
+                                format!("download process exited with code {code}: {line}")
+                            }
+                            None => format!("download process exited with code {code}"),
+                        }),
+                        None => {
+                            Some("download process ended before writing an exit code".to_owned())
+                        }
+                    };
+                    self.update_task_status(&task.id, TaskStatus::Paused, error);
+                    dirty = true;
+                }
+            }
+        }
+        dirty
     }
 
     fn effective_sources(&self) -> Vec<DownloadSourcePref> {
@@ -711,6 +836,7 @@ impl HubPane {
             hash_detail: None,
             error: None,
             created_unix_ms: now_unix_ms(),
+            run: None,
         };
         self.store.upsert(task.clone());
         self.persist_store();
@@ -781,6 +907,35 @@ impl HubPane {
             DownloaderKind::Auto | DownloaderKind::BuiltinHttp => PreferredDownloader::Auto,
         };
         let sources = self.effective_sources();
+        let req = CliDownloadRequest {
+            repo_id: task.repo_id.clone(),
+            include_files,
+            local_dir: task.local_dir.clone(),
+            sources,
+            preferred_downloader: pref,
+        };
+        if let Some(prepared) = prepare_detached_cli_download(
+            &req,
+            &report,
+            &run_script_path(&task.local_dir),
+            &run_exit_path(&task.local_dir),
+        ) {
+            match self.launch_detached_for_task(task, &prepared, cx) {
+                Ok(()) => return,
+                Err(err) => {
+                    log::warn!(
+                        "detached CLI download failed to start, falling back to in-process runner: {err}"
+                    );
+                    let _ = std::fs::remove_file(run_script_path(&task.local_dir));
+                }
+            }
+        }
+
+        // In-process fallback for machines without Git Bash or when detached spawn fails.
+        if let Some(record) = self.store.tasks.iter_mut().find(|t| t.id == task.id) {
+            record.run = None;
+        }
+        self.persist_store();
         let cancel = Arc::new(AtomicBool::new(false));
 
         self.active_cli = Some(ActiveCliRun {
@@ -799,13 +954,6 @@ impl HubPane {
         let logs_sink = Arc::clone(&self.pending_cli_logs);
         let res_sink = Arc::clone(&self.pending_cli_result);
         let tid = task.id.clone();
-        let req = CliDownloadRequest {
-            repo_id: task.repo_id.clone(),
-            include_files,
-            local_dir: task.local_dir.clone(),
-            sources,
-            preferred_downloader: pref,
-        };
         basalt_platform::spawn_thread("basalt-cli-model-dl", move || {
             let mut on_log = |line: String| {
                 logs_sink.lock().push(line);
@@ -814,6 +962,71 @@ impl HubPane {
             *res_sink.lock() = Some((tid, res));
         });
         cx.notify();
+    }
+
+    /// Launches a detached multi-source CLI wrapper and records its process identity.
+    fn launch_detached_for_task(
+        &mut self,
+        task: &DownloadTask,
+        prepared: &DetachedCliDownload,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        std::fs::create_dir_all(run_dir(&task.local_dir))
+            .map_err(|error| format!("failed to create run directory: {error}"))?;
+        let script_path = run_script_path(&task.local_dir);
+        let log_path = run_log_path(&task.local_dir);
+        let exit_path = run_exit_path(&task.local_dir);
+        // A resume starts from a clean exit marker/wrapper while keeping partial data; any
+        // previous run's Job Object must be terminated before reusing the destination.
+        if let Some(old_job) = self
+            .store
+            .tasks
+            .iter()
+            .find(|record| record.id == task.id)
+            .and_then(|record| record.run.as_ref())
+            .map(|run| run.job_name.clone())
+            && !old_job.is_empty()
+        {
+            let _ = terminate_job(&old_job);
+        }
+        cleanup_run_artifacts(&task.local_dir);
+        std::fs::write(&script_path, prepared.script_body.as_bytes())
+            .map_err(|error| format!("failed to write download script: {error}"))?;
+        let started_unix_ms = now_unix_ms();
+        let job_name = run_job_name(&task.id, started_unix_ms);
+        let pid = spawn_detached_command(
+            &prepared.program,
+            &prepared.args,
+            None,
+            &log_path,
+            &job_name,
+        )
+        .map_err(|error| format!("failed to spawn detached download: {error}"))?;
+        let run = DetachedRun {
+            pid,
+            job_name,
+            process_created_unix_ms: process_creation_unix_ms(pid).unwrap_or(0),
+            log_file: log_path,
+            exit_file: exit_path,
+            started_unix_ms,
+        };
+        if let Some(record) = self.store.tasks.iter_mut().find(|t| t.id == task.id) {
+            record.run = Some(run);
+            record.runner_label.clone_from(&prepared.runner_label);
+            record.status = TaskStatus::Downloading;
+            record.error = None;
+        }
+        self.persist_store();
+        self.active_cli = Some(ActiveCliRun {
+            task_id: task.id.clone(),
+            running: true,
+            pausing: false,
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            fallback_file: None,
+        });
+        cx.notify();
+        Ok(())
     }
 
     fn launch_http_for_task(&mut self, task_id: String, file: &HubFile, cx: &mut Context<Self>) {
@@ -862,7 +1075,46 @@ impl HubPane {
         cx.notify();
     }
 
+    /// Stops a detached CLI run (whole process tree) and persists the requested status.
+    ///
+    /// Returns `false` when the task has no detached run record, so callers keep the legacy
+    /// cooperative cancel path for in-process HTTP/CLI transfers.
+    fn stop_detached_run(&mut self, task_id: &str, status: TaskStatus) -> bool {
+        let Some(run) = self
+            .store
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| task.run.clone())
+        else {
+            return false;
+        };
+        // The named job kills the whole tree, including MSYS descendants that reparented away
+        // from the wrapper PID; fall back to taskkill for legacy records without a job name.
+        let job_terminated = terminate_job(&run.job_name);
+        if !job_terminated && process_is_same(run.pid, run.process_created_unix_ms) {
+            let _ = terminate_process_tree(run.pid);
+        }
+        if let Some(task) = self.store.tasks.iter_mut().find(|task| task.id == task_id) {
+            task.status = status;
+            task.error = None;
+        }
+        if self
+            .active_cli
+            .as_ref()
+            .is_some_and(|cli| cli.task_id == task_id)
+        {
+            self.active_cli = None;
+        }
+        self.persist_store();
+        true
+    }
+
     fn pause_active(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        if self.stop_detached_run(task_id, TaskStatus::Paused) {
+            cx.notify();
+            return;
+        }
         if let Some(cli) = self.active_cli.as_mut()
             && cli.task_id == task_id
         {
@@ -879,6 +1131,10 @@ impl HubPane {
     }
 
     fn cancel_active(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        if self.stop_detached_run(task_id, TaskStatus::Cancelled) {
+            cx.notify();
+            return;
+        }
         if let Some(cli) = self.active_cli.as_mut()
             && cli.task_id == task_id
         {
@@ -898,8 +1154,9 @@ impl HubPane {
         let Some(task) = self.store.tasks.iter().find(|t| t.id == task_id) else {
             return;
         };
-        if detect_external_files_ready(task) || !discover_basalt_in_dir(&task.local_dir).is_empty()
-        {
+        // Require the sidecar-aware readiness check: simply finding a .basalt file is not enough
+        // because aria2c writes sparse files at final size with a .aria2 control companion.
+        if detect_external_files_ready(task) {
             self.notice = Some(t!("hub.external_detected_verifying").into_owned());
             self.start_hash_verification(task_id, cx);
         } else {
@@ -926,7 +1183,14 @@ impl HubPane {
             )
         });
         let cli_busy = self.active_cli.as_ref().is_some_and(|cli| cli.running);
-        http_busy || cli_busy
+        // A persisted Downloading task whose detached run has not been adopted yet still owns
+        // the single active download slot.
+        let persisted_busy = self
+            .store
+            .tasks
+            .iter()
+            .any(|task| task.status == TaskStatus::Downloading);
+        http_busy || cli_busy || persisted_busy
     }
 
     #[expect(
@@ -960,7 +1224,12 @@ impl HubPane {
             let (status_text, status_color) = match task.status {
                 TaskStatus::Queued => (t!("hub.status_queued").into_owned(), theme::text_muted()),
                 TaskStatus::Downloading => {
-                    (t!("hub.stage_downloading").into_owned(), theme::signal())
+                    let label = if task.run.is_some() {
+                        t!("hub.stage_downloading_bg")
+                    } else {
+                        t!("hub.stage_downloading")
+                    };
+                    (label.into_owned(), theme::signal())
                 }
                 TaskStatus::Paused => (t!("hub.status_paused").into_owned(), theme::text_muted()),
                 TaskStatus::Verifying => (t!("hub.stage_verifying").into_owned(), theme::signal()),
@@ -1117,6 +1386,16 @@ impl HubPane {
                         .text_color(theme::text_muted())
                         .child(meta_line),
                 );
+
+            if let Some(error) = &task.error
+                && task.hash_state != HashVerifyState::Mismatch
+            {
+                item_box = item_box.child(
+                    theme::type_caption(div())
+                        .text_color(theme::danger())
+                        .child(error.clone()),
+                );
+            }
 
             if let Some(detail) = &task.hash_detail {
                 let hash_color = match task.hash_state {
