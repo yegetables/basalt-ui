@@ -244,6 +244,7 @@ pub struct BasaltShell {
     pending_update_stage: Arc<Mutex<Option<String>>>,
     pending_update_install: Arc<Mutex<Option<Result<InstalledBasalt, String>>>>,
     app_update_checking: bool,
+    app_update_check_automatic: bool,
     app_update_installing: bool,
     app_update_stage: Option<String>,
     app_update_check: Option<Result<AppUpdateCheckResult, String>>,
@@ -533,6 +534,7 @@ impl BasaltShell {
             pending_update_stage: Arc::new(Mutex::new(None)),
             pending_update_install: Arc::new(Mutex::new(None)),
             app_update_checking: false,
+            app_update_check_automatic: false,
             app_update_installing: false,
             app_update_stage: None,
             app_update_check: None,
@@ -927,12 +929,19 @@ impl BasaltShell {
                         let app_upd_check = shell.pending_app_update_check.lock().take();
                         if let Some(result) = app_upd_check {
                             shell.app_update_checking = false;
+                            let was_automatic = shell.app_update_check_automatic;
+                            shell.app_update_check_automatic = false;
                             shell.app_update_stage = None;
                             let failed = result.is_err();
-                            let auto_install = match &result {
-                                Ok(res) => res.update_available && shell.settings.app_auto_update,
-                                Err(_) => false,
-                            };
+                            // Only scheduled automatic checks may auto-download; manual checks
+                            // just report the result and leave installing to the explicit button.
+                            let auto_install = was_automatic
+                                && match &result {
+                                    Ok(res) => {
+                                        res.update_available && shell.settings.app_auto_update
+                                    }
+                                    Err(_) => false,
+                                };
                             shell.app_update_check = Some(result);
                             if auto_install {
                                 shell.install_app_update(cx);
@@ -979,7 +988,7 @@ impl BasaltShell {
                                 .app_update_last_check_unix_ms
                                 .max(shell.last_app_update_auto_attempt_ms);
                             if now_ms.saturating_sub(last_ms) >= APP_AUTO_CHECK_INTERVAL_MS {
-                                shell.check_app_update(cx);
+                                shell.check_app_update(cx, true);
                                 dirty = true;
                             }
                         }
@@ -1351,7 +1360,7 @@ impl BasaltShell {
     }
 
     /// Checks GitHub Releases for a newer Basalt UI build (manual or daily automatic check).
-    fn check_app_update(&mut self, cx: &mut Context<Self>) {
+    fn check_app_update(&mut self, cx: &mut Context<Self>, automatic: bool) {
         if self.app_update_checking || self.app_update_installing {
             return;
         }
@@ -1360,6 +1369,7 @@ impl BasaltShell {
         self.last_app_update_auto_attempt_ms = now_ms;
         self.persist_settings();
         self.app_update_checking = true;
+        self.app_update_check_automatic = automatic;
         self.app_update_stage = None;
         self.app_update_notice = None;
         let current = APP_VERSION.to_owned();
@@ -5413,7 +5423,7 @@ impl BasaltShell {
                         .disabled(self.app_update_checking || self.app_update_installing)
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
-                                this.check_app_update(cx);
+                                this.check_app_update(cx, false);
                             },
                         )),
                     )
