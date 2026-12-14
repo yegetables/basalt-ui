@@ -14,7 +14,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::manager::{DownloadTask, detect_external_files_ready};
+use crate::manager::{DownloadTask, DownloaderKind, TaskStatus, detect_external_files_ready};
 
 /// Subdirectory inside `local_dir` holding detached-run control files.
 pub const RUN_DIR_NAME: &str = ".basalt-download";
@@ -145,6 +145,74 @@ pub fn reconcile_task(task: &DownloadTask, process_alive: bool) -> Option<RunDec
     }))
 }
 
+/// Returns `true` when a dead detached run should automatically switch to built-in HTTP.
+///
+/// Only single-file tasks can use the built-in HTTP downloader, and only an implicitly failed
+/// run (still marked `Downloading`, wrapper exited non-zero or died without a marker) qualifies;
+/// explicit user pause/cancel transitions happen before polling and are not eligible.
+#[must_use]
+pub fn should_fallback_to_http(task: &DownloadTask, decision: RunDecision) -> bool {
+    task.files.len() == 1
+        && task.status == TaskStatus::Downloading
+        && matches!(decision, RunDecision::Paused { exit_code } if exit_code != Some(0))
+}
+
+/// Marks a single-file task as a built-in HTTP fallback transfer.
+///
+/// Clears the detached run and persists `BuiltinHttp` as the task downloader so a later restart
+/// keeps the fallback choice and manual resume continues from the HTTP `.part` checkpoint.
+/// Returns `false` when the task does not describe exactly one expected file.
+pub fn apply_http_fallback_state(task: &mut DownloadTask) -> bool {
+    if task.files.len() != 1 {
+        return false;
+    }
+    task.run = None;
+    task.downloader = DownloaderKind::BuiltinHttp;
+    task.status = TaskStatus::Downloading;
+    task.error = None;
+    true
+}
+
+/// Summary of startup normalization for persisted download tasks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadNormalizationSummary {
+    /// Detached runs left `Downloading` so the poll loop can adopt or reconcile them.
+    pub detached_resumed: usize,
+    /// In-process transfers that cannot survive app exit and became `Paused`.
+    pub in_process_paused: usize,
+}
+
+/// Applies restart recovery rules to persisted tasks.
+///
+/// Detached runs keep `Downloading` (the poll loop reconciles process evidence), while in-process
+/// transfers (built-in HTTP or legacy CLI) become `Paused` so the user can resume from `.part`.
+pub fn normalize_loaded_tasks(tasks: &mut [DownloadTask]) -> LoadNormalizationSummary {
+    let mut summary = LoadNormalizationSummary::default();
+    for task in tasks {
+        if matches!(task.status, TaskStatus::Downloading | TaskStatus::Verifying) {
+            let before = task.status;
+            let has_run = task.run.is_some();
+            if has_run {
+                task.status = TaskStatus::Downloading;
+                summary.detached_resumed += 1;
+            } else {
+                task.status = TaskStatus::Paused;
+                summary.in_process_paused += 1;
+            }
+            log::debug!(
+                "hub startup normalize: task={} downloader={:?} has_run={} pid={:?} status={:?}->{:?}",
+                task.id,
+                task.downloader,
+                has_run,
+                task.run.as_ref().map(|run| run.pid),
+                before,
+                task.status
+            );
+        }
+    }
+    summary
+}
+
 /// Reads up to `max_bytes` from the end of a download log and returns up to `max_lines`
 /// non-empty lines with ANSI escape sequences stripped. Carriage-return progress updates are
 /// split like newlines so the newest hfd progress line is visible.
@@ -221,13 +289,146 @@ fn strip_ansi_and_controls(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use tempfile::TempDir;
 
     use super::{
-        RunDecision, RunEvidence, cleanup_run_artifacts, decide_run, read_exit_code, read_log_tail,
-        run_dir, run_exit_path, run_log_path, run_script_path,
+        RunDecision, RunEvidence, cleanup_run_artifacts, decide_run, normalize_loaded_tasks,
+        read_exit_code, read_log_tail, run_dir, run_exit_path, run_log_path, run_script_path,
+        should_fallback_to_http,
     };
+    use crate::manager::{DetachedRun, DownloadTask, ExpectedFile, TaskStatus};
+
+    fn task_with(files: usize, status: TaskStatus, has_run: bool) -> DownloadTask {
+        let mut task = DownloadTask::queued("task-1", "org/repo", PathBuf::from("."));
+        task.files = (0..files)
+            .map(|idx| ExpectedFile::new(format!("file-{idx}.basalt"), "https://example/file"))
+            .collect();
+        task.status = status;
+        if has_run {
+            task.run = Some(DetachedRun {
+                pid: 4242,
+                job_name: "Local\\BasaltUI-Download-test-1".to_owned(),
+                process_created_unix_ms: 1,
+                log_file: PathBuf::from("download.log"),
+                exit_file: PathBuf::from("download.exit"),
+                started_unix_ms: 0,
+            });
+        }
+        task
+    }
+
+    #[test]
+    fn http_fallback_applies_only_to_failed_single_file_downloading_tasks() {
+        let single_downloading = task_with(1, TaskStatus::Downloading, true);
+        assert!(should_fallback_to_http(
+            &single_downloading,
+            RunDecision::Paused { exit_code: Some(7) }
+        ));
+        assert!(should_fallback_to_http(
+            &single_downloading,
+            RunDecision::Paused { exit_code: None }
+        ));
+        assert!(!should_fallback_to_http(
+            &single_downloading,
+            RunDecision::Paused { exit_code: Some(0) }
+        ));
+        assert!(!should_fallback_to_http(
+            &single_downloading,
+            RunDecision::Verify
+        ));
+        assert!(!should_fallback_to_http(
+            &single_downloading,
+            RunDecision::Adopted
+        ));
+
+        let multi_file = task_with(2, TaskStatus::Downloading, true);
+        assert!(!should_fallback_to_http(
+            &multi_file,
+            RunDecision::Paused { exit_code: Some(7) }
+        ));
+        let no_files = task_with(0, TaskStatus::Downloading, true);
+        assert!(!should_fallback_to_http(
+            &no_files,
+            RunDecision::Paused { exit_code: Some(7) }
+        ));
+
+        for status in [
+            TaskStatus::Paused,
+            TaskStatus::Cancelled,
+            TaskStatus::Failed,
+            TaskStatus::Completed,
+        ] {
+            let task = task_with(1, status, true);
+            assert!(
+                !should_fallback_to_http(&task, RunDecision::Paused { exit_code: Some(7) }),
+                "explicit/non-downloading status {status:?} must not auto-fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_http_fallback_state_clears_run_switches_downloader_and_roundtrips_store() {
+        let temp = TempDir::new().expect("tempdir");
+        let store_path = temp.path().join("downloads.json");
+        let mut task = task_with(1, TaskStatus::Downloading, true);
+        task.runner_label = "hf CLI".to_owned();
+        task.error = Some("wrapper failed".to_owned());
+        assert!(super::apply_http_fallback_state(&mut task));
+        assert_eq!(task.downloader, crate::manager::DownloaderKind::BuiltinHttp);
+        assert_eq!(task.status, TaskStatus::Downloading);
+        assert!(task.run.is_none());
+        assert!(task.error.is_none());
+
+        let mut store = crate::manager::DownloadStore::default();
+        store.upsert(task);
+        store.save(&store_path).expect("save store");
+        let mut loaded = crate::manager::DownloadStore::load(&store_path);
+        assert_eq!(loaded.tasks.len(), 1);
+        assert_eq!(
+            loaded.tasks[0].downloader,
+            crate::manager::DownloaderKind::BuiltinHttp
+        );
+        assert!(loaded.tasks[0].run.is_none());
+        let summary = normalize_loaded_tasks(&mut loaded.tasks);
+        assert_eq!(summary.in_process_paused, 1);
+        assert_eq!(loaded.tasks[0].status, TaskStatus::Paused);
+        assert_eq!(
+            loaded.tasks[0].downloader,
+            crate::manager::DownloaderKind::BuiltinHttp
+        );
+
+        let mut multi = task_with(2, TaskStatus::Downloading, true);
+        assert!(!super::apply_http_fallback_state(&mut multi));
+        assert_eq!(
+            multi.downloader,
+            crate::manager::DownloaderKind::Auto,
+            "ineligible task must stay untouched"
+        );
+    }
+
+    #[test]
+    fn startup_normalization_keeps_detached_runs_and_pauses_in_process_tasks() {
+        let mut tasks = vec![
+            task_with(1, TaskStatus::Downloading, true),
+            task_with(1, TaskStatus::Downloading, false),
+            task_with(1, TaskStatus::Verifying, false),
+            task_with(1, TaskStatus::Verifying, true),
+            task_with(1, TaskStatus::Paused, true),
+            task_with(1, TaskStatus::Completed, false),
+        ];
+        let summary = normalize_loaded_tasks(&mut tasks);
+        assert_eq!(summary.detached_resumed, 2);
+        assert_eq!(summary.in_process_paused, 2);
+        assert_eq!(tasks[0].status, TaskStatus::Downloading);
+        assert_eq!(tasks[1].status, TaskStatus::Paused);
+        assert!(tasks[1].run.is_none());
+        assert_eq!(tasks[2].status, TaskStatus::Paused);
+        assert_eq!(tasks[3].status, TaskStatus::Downloading);
+        assert_eq!(tasks[4].status, TaskStatus::Paused);
+        assert_eq!(tasks[5].status, TaskStatus::Completed);
+    }
 
     #[test]
     fn decision_adopts_live_process_then_verifies_only_when_complete() {

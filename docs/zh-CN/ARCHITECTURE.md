@@ -66,7 +66,7 @@ Basalt UI 采用分层 Rust Workspace 架构。**每个 crate 仅在对应功能
 - **硬件识别与 Basalt 引擎闭环**：GPU/显存检测、Basalt 引擎发现/就绪、本地模型导入（`.basalt` / `.gguf`）、一键启停、实时日志与 `.launch.json` 持久化。
 - **遥测条与自定义参数启动器**：工作台实时硬件遥测磁贴/迷你折线图、引号感知的自定义启动参数、实时引擎日志。
 - **OpenAI Chat 网关与内置对话**：固定 `127.0.0.1:15554` 网关 + 内置对话页（多会话、流式输出、推理块、图片附件、多行输入框：`Enter` 换行 / `Ctrl+Enter` 发送）+ 客户端接入指引。
-- **模型中心与 Windows 发布打包**：HF Mirror（默认）/ Hugging Face / ModelScope 检索、下载前显存预检、断点续传与 SHA-256 校验、持久化下载管理（CLI 下载器 `hfd + aria2c`、`hf CLI`、ModelScope CLI 在独立后台进程中运行，无缝重启/更新 UI 或完全退出软件后仍继续；重开时接管存活运行并校验关闭期间完成的任务；进程内 HTTP 回退退出即暂停、保留 `.part` 手动续下）、绿色便携 ZIP 打包（支持覆盖更新并完整保留 `profile/` 与 `data/`），以及按用户安装的 MSI 安装包。
+- **模型中心与 Windows 发布打包**：HF Mirror（默认）/ Hugging Face / ModelScope 检索、下载前显存预检、断点续传与 SHA-256 校验、持久化下载管理（CLI 下载器 `hfd + aria2c`、`hf CLI`、ModelScope CLI 在独立后台进程中运行，无缝重启/更新 UI 或完全退出软件后仍继续；重开时接管存活运行并校验关闭期间完成的任务；单文件 CLI 失败自动回退进程内 HTTP，并把 `BuiltinHttp` 持久化到任务，重启后手动「继续」从 `.part` 通过 Range 续传）、绿色便携 ZIP 打包（支持覆盖更新并完整保留 `profile/` 与 `data/`），以及按用户安装的 MSI 安装包。
 - **加固与维护**：Basalt 引擎发行版更新器与无缝重启交接、Basalt UI 自更新器（每日自动检测、自动下载并原地替换、失败回退发布页链接）、CLI 工具链探测/下载器、Python venv 安装器（uv 优先）、系统托盘与开机登录启动、命名 Bearer API Key 鉴权、网关遥测与监控页、Basalt 配置编辑器与「关于」卡片。
 
 *（后续规划：多实例并行路由、内建测速基准、`llama.cpp` 及其他引擎适配器。）*
