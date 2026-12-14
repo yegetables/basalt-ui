@@ -17,6 +17,7 @@
 
 pub mod download;
 pub mod manager;
+pub mod runs;
 pub mod search;
 pub mod vram;
 
