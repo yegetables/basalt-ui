@@ -62,6 +62,7 @@ use basalt_platform::tray::{
 };
 
 mod api_models;
+mod app_log;
 mod chat;
 mod config_editor;
 mod hub;
@@ -7611,8 +7612,7 @@ fn apply_visual_settings(settings: &Settings) {
     reason = "initializes portable config, engine adoption, gateway retry loop, and GPUI window"
 )]
 pub fn run() -> ExitCode {
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+    app_log::init();
 
     let settings_path = basalt_platform::paths::settings_file().ok();
     let settings = settings_path
