@@ -1153,6 +1153,14 @@ impl ApiRuntime {
         })
     }
 
+    /// True when the alias store knows this alias, with or without an auto-load default.
+    fn alias_is_known(&self, requested: &str) -> bool {
+        matches!(
+            self.inner.store.lock().resolve_alias(requested),
+            AliasResolution::AutoLoad { .. } | AliasResolution::NotEnabled { .. }
+        )
+    }
+
     /// Blocks until the requested alias can serve chat, auto-loading its default when idle.
     #[expect(
         clippy::too_many_lines,
@@ -1177,6 +1185,14 @@ impl ApiRuntime {
                             model_name: running.alias,
                         });
                     }
+                    // An alias the store has never seen is a 400 listing the available
+                    // aliases; only a known alias may reach the hot-switch conflict.
+                    if !self.alias_is_known(requested) {
+                        return Err(AutoLoadError::UnknownModel {
+                            requested: requested.to_owned(),
+                            available: self.available_aliases(),
+                        });
+                    }
                     return Err(AutoLoadError::Conflict {
                         message: format!(
                             "model '{}' is not loaded; running model is '{}'; hot-switching is not supported",
@@ -1192,6 +1208,14 @@ impl ApiRuntime {
                             .map_or_else(|| model_name.clone(), |s| s.identity.alias.clone())
                     };
                     if !starting_alias.eq_ignore_ascii_case(requested) {
+                        // Same split as the Ready arm: unknown aliases get a 400 with
+                        // the loading alias listed, known ones stay a 409 conflict.
+                        if !self.alias_is_known(requested) {
+                            return Err(AutoLoadError::UnknownModel {
+                                requested: requested.to_owned(),
+                                available: self.available_aliases(),
+                            });
+                        }
                         return Err(AutoLoadError::Conflict {
                             message: format!(
                                 "model '{}' is currently loading; retry after it becomes ready before requesting '{}'",
@@ -2922,15 +2946,20 @@ mod tests {
         let env = TestEnv::immediate(18_010);
         let model_a = env.add_model("model-a", b"a");
         let model_b = env.add_model("model-b", b"b");
-        env.index(&[model_a.clone(), model_b.clone()]);
+        let model_c = env.add_model("model-c", b"c");
+        env.index(&[model_a.clone(), model_b.clone(), model_c.clone()]);
         let hash_a = env.hash(&model_a);
         let hash_b = env.hash(&model_b);
+        let hash_c = env.hash(&model_c);
         env.runtime
-            .set_model_alias(&hash_a, "qwen4")
+            .set_model_alias(&hash_a, "qwen4-35b")
             .expect("alias a");
         env.runtime
             .set_model_alias(&hash_b, "llama3")
             .expect("alias b");
+        env.runtime
+            .set_model_alias(&hash_c, "mistral")
+            .expect("alias c");
         env.runtime
             .set_auto_default("llama3", Some(&hash_b))
             .expect("default b");
@@ -2990,45 +3019,73 @@ mod tests {
         assert_eq!(ready.port, 18_010);
         assert_eq!(env.engine.start_calls().len(), 1);
 
-        // Ready with a mismatching alias returns a conflict without hot-switching.
+        // Ready with a mismatching but known alias conflicts without hot-switching.
         env.engine.set_status(EngineStatus::Idle);
         env.runtime.note_stopped();
         env.engine.set_status(EngineStatus::Ready {
             port: 18_011,
-            model_name: "qwen4".to_owned(),
+            model_name: "qwen4-35b".to_owned(),
         });
         env.runtime
-            .note_manual_start("qwen4", Some(&model_a), Some(hash_a));
+            .note_manual_start("qwen4-35b", Some(&model_a), Some(hash_a));
         env.runtime.tick();
         assert_eq!(
             env.runtime.models_view_for_gateway(),
             ModelsView::PassThrough { port: 18_011 }
         );
-        assert_eq!(env.runtime.available_aliases(), vec!["qwen4".to_owned()]);
-        let conflict = env
-            .runtime
-            .ensure_chat_ready("llama3")
-            .expect_err("ready conflict");
-        assert!(matches!(conflict, AutoLoadError::Conflict { .. }));
-        assert_eq!(conflict.status().as_u16(), 409);
-        assert_eq!(conflict.kind(), "model_conflict");
-        assert!(conflict.message().contains("running model is 'qwen4'"));
-        assert!(
-            conflict
-                .message()
-                .contains("hot-switching is not supported")
+        assert_eq!(
+            env.runtime.available_aliases(),
+            vec!["qwen4-35b".to_owned()]
         );
+        for known in ["llama3", "mistral"] {
+            let conflict = env
+                .runtime
+                .ensure_chat_ready(known)
+                .expect_err("ready conflict");
+            assert!(matches!(conflict, AutoLoadError::Conflict { .. }));
+            assert_eq!(conflict.status().as_u16(), 409);
+            assert_eq!(conflict.kind(), "model_conflict");
+            assert!(conflict.message().contains("running model is 'qwen4-35b'"));
+            assert!(
+                conflict
+                    .message()
+                    .contains("hot-switching is not supported")
+            );
+        }
         assert_eq!(env.engine.start_calls().len(), 1);
         assert_eq!(env.engine.stop_calls(), 0);
+        // Unknown aliases, including a prefix of the running alias, are a 400
+        // listing the available aliases and start no engine.
+        for unknown in ["gpt-4o", "qwen4"] {
+            let error = env
+                .runtime
+                .ensure_chat_ready(unknown)
+                .expect_err("unknown alias while ready");
+            match &error {
+                AutoLoadError::UnknownModel {
+                    requested: inner,
+                    available,
+                } => {
+                    assert_eq!(inner, unknown);
+                    assert_eq!(available, &vec!["qwen4-35b".to_owned()]);
+                }
+                other => panic!("expected unknown model for {unknown:?}, got {other:?}"),
+            }
+            assert_eq!(error.status().as_u16(), 400);
+            assert_eq!(error.kind(), "model_not_found");
+            assert!(error.message().contains("available aliases: qwen4-35b"));
+        }
+        assert_eq!(env.engine.start_calls().len(), 1);
         let ready = env
             .runtime
-            .ensure_chat_ready("QWEN4")
+            .ensure_chat_ready("QWEN4-35B")
             .expect("running alias matches");
         assert_eq!(ready.port, 18_011);
-        assert_eq!(ready.model_name, "qwen4");
+        assert_eq!(ready.model_name, "qwen4-35b");
         assert_eq!(env.engine.start_calls().len(), 1);
 
-        // Starting another alias exposes only the loading alias and conflicts on other names.
+        // Starting another alias exposes only the loading alias; unknown names
+        // get a 400 listing it while known names stay a 409 conflict.
         env.runtime.note_stopped();
         env.engine.set_status(EngineStatus::Starting {
             model_name: "llama3".to_owned(),
@@ -3044,13 +3101,33 @@ mod tests {
             }
         );
         assert_eq!(env.runtime.available_aliases(), vec!["llama3".to_owned()]);
-        let conflict = env
+        let unknown = env
             .runtime
-            .ensure_chat_ready("qwen4")
-            .expect_err("starting conflict");
-        assert!(matches!(conflict, AutoLoadError::Conflict { .. }));
-        assert!(conflict.message().contains("llama3"));
-        assert!(conflict.message().contains("currently loading"));
+            .ensure_chat_ready("gpt-4o")
+            .expect_err("unknown alias while starting");
+        match &unknown {
+            AutoLoadError::UnknownModel {
+                requested: inner,
+                available,
+            } => {
+                assert_eq!(inner, "gpt-4o");
+                assert_eq!(available, &vec!["llama3".to_owned()]);
+            }
+            other => panic!("expected unknown model while starting, got {other:?}"),
+        }
+        assert_eq!(unknown.status().as_u16(), 400);
+        assert_eq!(unknown.kind(), "model_not_found");
+        assert!(unknown.message().contains("available aliases: llama3"));
+        for known in ["qwen4-35b", "mistral"] {
+            let conflict = env
+                .runtime
+                .ensure_chat_ready(known)
+                .expect_err("starting conflict");
+            assert!(matches!(conflict, AutoLoadError::Conflict { .. }));
+            assert_eq!(conflict.status().as_u16(), 409);
+            assert!(conflict.message().contains("llama3"));
+            assert!(conflict.message().contains("currently loading"));
+        }
     }
 
     #[test]
