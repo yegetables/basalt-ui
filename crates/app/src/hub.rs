@@ -23,12 +23,13 @@ use basalt_engines::toolchain::{
 use basalt_hub::download::{DownloadProgress, DownloadStage, spawn_download_file};
 use basalt_hub::manager::{
     DetachedRun, DownloadStore, DownloadTask, DownloaderKind, ExpectedFile, HashCheckOutcome,
-    HashVerifyState, TaskStatus, cleanup_placeholder, detect_external_files_ready, new_task_id,
-    prepare_task_directory, verify_task_hashes,
+    HashVerifyState, TaskStatus, cleanup_cli_partials_for_http, cleanup_placeholder,
+    detect_external_files_ready, new_task_id, prepare_task_directory, verify_task_hashes,
 };
 use basalt_hub::runs::{
-    RunDecision, cleanup_run_artifacts, read_log_tail, reconcile_task, run_dir, run_exit_path,
-    run_job_name, run_log_path, run_script_path,
+    RunDecision, apply_http_fallback_state, cleanup_run_artifacts, normalize_loaded_tasks,
+    read_exit_code, read_log_tail, reconcile_task, run_dir, run_exit_path, run_job_name,
+    run_log_path, run_script_path, should_fallback_to_http,
 };
 use basalt_hub::search::{
     HubFile, HubModel, HubSort, HubSource, parse_direct_repo_input, repo_web_url,
@@ -178,15 +179,16 @@ impl HubPane {
         // Detached CLI runs are reconciled against their process/log/exit evidence by the poll
         // loop; in-process transfers (built-in HTTP or legacy CLI) cannot survive an app exit, so
         // their unfinished tasks become Paused and resume from their retained `.part` file.
-        for task in &mut store.tasks {
-            if matches!(task.status, TaskStatus::Downloading | TaskStatus::Verifying) {
-                task.status = if task.run.is_some() {
-                    TaskStatus::Downloading
-                } else {
-                    TaskStatus::Paused
-                };
-            }
-        }
+        let normalization = normalize_loaded_tasks(&mut store.tasks);
+        log::info!(
+            "hub store loaded: path={} tasks={} detached_resumed={} in_process_paused={}",
+            store_path
+                .as_deref()
+                .map_or_else(|| "<memory>".to_owned(), |path| path.display().to_string()),
+            store.tasks.len(),
+            normalization.detached_resumed,
+            normalization.in_process_paused
+        );
 
         let pending_search: SearchSlot = Arc::new(Mutex::new(None));
         let pending_files: FilesSlot = Arc::new(Mutex::new(None));
@@ -267,6 +269,12 @@ impl HubPane {
                                 match progress.stage {
                                     DownloadStage::Completed if !active.notified_verify => {
                                         active.notified_verify = true;
+                                        log::info!(
+                                            "hub http transfer complete: task={} filename={} downloaded_bytes={} -> verifying",
+                                            tid,
+                                            active.filename,
+                                            progress.downloaded_bytes
+                                        );
                                         trigger_verify = Some(tid);
                                     }
                                     DownloadStage::Cancelled => {
@@ -275,9 +283,22 @@ impl HubPane {
                                         } else {
                                             TaskStatus::Cancelled
                                         };
+                                        log::info!(
+                                            "hub http download cancelled: task={} filename={} pausing={} next_status={:?}",
+                                            tid,
+                                            active.filename,
+                                            active.pausing,
+                                            next_status
+                                        );
                                         status_update = Some((tid, next_status, None));
                                     }
                                     DownloadStage::Failed => {
+                                        log::warn!(
+                                            "hub http download failed: task={} filename={} error={:?}",
+                                            tid,
+                                            active.filename,
+                                            progress.error
+                                        );
                                         status_update =
                                             Some((tid, TaskStatus::Failed, progress.error.clone()));
                                     }
@@ -340,9 +361,30 @@ impl HubPane {
                                     if was_pausing {
                                         pane.update_task_status(&tid, TaskStatus::Paused, None);
                                     } else if let Some(file) = http_fallback {
+                                        let fallback_task = pane
+                                            .store
+                                            .tasks
+                                            .iter()
+                                            .find(|task| task.id == tid)
+                                            .cloned();
+                                        log::info!(
+                                            "hub in-process cli fallback: task={} file={} error={err}",
+                                            tid,
+                                            file.filename
+                                        );
                                         pane.notice =
                                             Some(t!("hub.cli_fallback_http").into_owned());
-                                        pane.launch_http_for_task(tid, &file, cx);
+                                        if let Some(task) = fallback_task {
+                                            if !pane.switch_task_to_http_fallback(
+                                                &task,
+                                                "in-process-cli-fallback",
+                                                cx,
+                                            ) {
+                                                pane.launch_http_for_task(tid, &file, cx);
+                                            }
+                                        } else {
+                                            pane.launch_http_for_task(tid, &file, cx);
+                                        }
                                     } else if err.contains("取消") || err.contains("cancel") {
                                         pane.update_task_status(&tid, TaskStatus::Cancelled, None);
                                     } else {
@@ -453,7 +495,19 @@ impl HubPane {
 
     fn update_task_status(&mut self, id: &str, status: TaskStatus, error: Option<String>) {
         if let Some(task) = self.store.tasks.iter_mut().find(|t| t.id == id) {
+            let old_status = task.status;
+            let downloader = task.downloader;
+            let runner = task.runner_label.clone();
             task.status = status;
+            log::info!(
+                "hub task status: task={} downloader={:?} runner={} {:?}->{:?} error={:?}",
+                id,
+                downloader,
+                runner,
+                old_status,
+                status,
+                error
+            );
             task.error = error;
         }
         self.persist_store();
@@ -475,11 +529,23 @@ impl HubPane {
 
     fn apply_hash_verification_outcome(&mut self, task_id: &str, outcome: HashCheckOutcome) {
         let mut import_dir: Option<PathBuf> = None;
+        log::info!(
+            "hub verify outcome: task={} hash_state={:?} detail={}",
+            task_id,
+            outcome.state,
+            outcome.detail
+        );
         if let Some(task) = self.store.tasks.iter_mut().find(|t| t.id == task_id) {
             task.hash_state = outcome.state;
             task.hash_detail = Some(outcome.detail.clone());
             match outcome.state {
                 HashVerifyState::Mismatch => {
+                    log::warn!(
+                        "hub verify mismatch: task={} downloader={:?} runner={} -> HashMismatch",
+                        task.id,
+                        task.downloader,
+                        task.runner_label
+                    );
                     task.status = TaskStatus::HashMismatch;
                     task.error = Some(outcome.detail);
                 }
@@ -498,6 +564,12 @@ impl HubPane {
         self.persist_store();
         if let Some(dir) = import_dir {
             let discovered = discover_basalt_in_dir(&dir);
+            log::info!(
+                "hub task completed: task={} local_dir={} discovered_models={}",
+                task_id,
+                dir.display(),
+                discovered.len()
+            );
             if !discovered.is_empty() {
                 self.completed_downloads.lock().extend(discovered);
             }
@@ -507,7 +579,12 @@ impl HubPane {
     /// Reconciles persisted detached CLI runs with live process/exit/artifact evidence.
     ///
     /// Runs on every hub tick so a restarted UI adopts still-running downloads, verifies
-    /// downloads that finished while the app was closed, and pauses dead incomplete runs.
+    /// downloads that finished while the app was closed, falls back to built-in HTTP for
+    /// failed single-file CLI runs, and pauses dead incomplete runs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reconciliation logs evidence and handles adopt, verify, pause, and HTTP fallback"
+    )]
     fn poll_detached_runs(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         let candidates: Vec<DownloadTask> = self
@@ -530,11 +607,32 @@ impl HubPane {
             if task.status == TaskStatus::Paused && !alive {
                 continue;
             }
+            let exit_code = read_exit_code(&run.exit_file);
+            let artifacts_ready = detect_external_files_ready(&task);
             let Some(decision) = reconcile_task(&task, alive) else {
                 continue;
             };
+            log::debug!(
+                "hub detached poll: task={} status={:?} downloader={:?} pid={} created_ms={} job={} alive={} exit_code={:?} artifacts_ready={} decision={:?}",
+                task.id,
+                task.status,
+                task.downloader,
+                run.pid,
+                run.process_created_unix_ms,
+                run.job_name,
+                alive,
+                exit_code,
+                artifacts_ready,
+                decision
+            );
             match decision {
                 RunDecision::Adopted => {
+                    let active_cli_matches = self
+                        .active_cli
+                        .as_ref()
+                        .is_some_and(|cli| cli.task_id == task.id);
+                    let newly_adopted =
+                        task.status != TaskStatus::Downloading || !active_cli_matches;
                     if task.status != TaskStatus::Downloading
                         && let Some(record) = self
                             .store
@@ -546,6 +644,17 @@ impl HubPane {
                         record.error = None;
                         self.persist_store();
                         dirty = true;
+                    }
+                    if newly_adopted {
+                        log::info!(
+                            "hub detached adopted: task={} downloader={:?} pid={} created_ms={} job={} log={}",
+                            task.id,
+                            task.downloader,
+                            run.pid,
+                            run.process_created_unix_ms,
+                            run.job_name,
+                            run.log_file.display()
+                        );
                     }
                     let logs = read_log_tail(&run.log_file, 8192, MAX_CLI_LOG_LINES);
                     match self.active_cli.as_mut() {
@@ -570,6 +679,13 @@ impl HubPane {
                     }
                 }
                 RunDecision::Verify => {
+                    log::info!(
+                        "hub detached finished: task={} downloader={:?} exit_code={:?} artifacts_ready={} -> verifying",
+                        task.id,
+                        task.downloader,
+                        exit_code,
+                        artifacts_ready
+                    );
                     if self
                         .active_cli
                         .as_ref()
@@ -581,6 +697,27 @@ impl HubPane {
                     dirty = true;
                 }
                 RunDecision::Paused { exit_code } => {
+                    if should_fallback_to_http(&task, decision) {
+                        log::info!(
+                            "hub detached failed: task={} downloader={:?} exit_code={:?} artifacts_ready={} -> trying built-in HTTP fallback",
+                            task.id,
+                            task.downloader,
+                            exit_code,
+                            artifacts_ready
+                        );
+                        let trigger = format!("detached-exited:{exit_code:?}");
+                        if self.switch_task_to_http_fallback(&task, &trigger, cx) {
+                            dirty = true;
+                            continue;
+                        }
+                    }
+                    log::info!(
+                        "hub detached failed: task={} downloader={:?} exit_code={:?} artifacts_ready={} -> paused (http fallback not applicable)",
+                        task.id,
+                        task.downloader,
+                        exit_code,
+                        artifacts_ready
+                    );
                     if self
                         .active_cli
                         .as_ref()
@@ -851,6 +988,15 @@ impl HubPane {
         let Some(mut task) = self.store.tasks.iter().find(|t| t.id == task_id).cloned() else {
             return;
         };
+        log::info!(
+            "hub resume requested: task={} previous_status={:?} downloader={:?} runner={} has_run={} existing_part_bytes={}",
+            task.id,
+            task.status,
+            task.downloader,
+            task.runner_label,
+            task.run.is_some(),
+            http_part_bytes_for_task(&task)
+        );
         let _ = prepare_task_directory(&task.local_dir, &task.repo_id);
         task.status = TaskStatus::Downloading;
         task.error = None;
@@ -859,6 +1005,10 @@ impl HubPane {
         self.dispatch_task(&task, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches built-in HTTP, detached CLI, or in-process fallback with logging"
+    )]
     fn dispatch_task(&mut self, task: &DownloadTask, cx: &mut Context<Self>) {
         let single_hub_file = task.files.first().map(|f| HubFile {
             filename: f.filename.clone(),
@@ -924,7 +1074,8 @@ impl HubPane {
                 Ok(()) => return,
                 Err(err) => {
                     log::warn!(
-                        "detached CLI download failed to start, falling back to in-process runner: {err}"
+                        "hub detached launch failed: task={} error={err} -> falling back to in-process CLI runner",
+                        task.id
                     );
                     let _ = std::fs::remove_file(run_script_path(&task.local_dir));
                 }
@@ -932,6 +1083,12 @@ impl HubPane {
         }
 
         // In-process fallback for machines without Git Bash or when detached spawn fails.
+        log::info!(
+            "hub dispatch: task={} downloader={:?} runner={} -> in-process CLI runner",
+            task.id,
+            task.downloader,
+            task.runner_label
+        );
         if let Some(record) = self.store.tasks.iter_mut().find(|t| t.id == task.id) {
             record.run = None;
         }
@@ -1010,6 +1167,18 @@ impl HubPane {
             exit_file: exit_path,
             started_unix_ms,
         };
+        log::info!(
+            "hub detached launch: task={} downloader={:?} runner={} pid={} created_ms={} job={} script={} log={} exit={}",
+            task.id,
+            task.downloader,
+            prepared.runner_label,
+            run.pid,
+            run.process_created_unix_ms,
+            run.job_name,
+            script_path.display(),
+            run.log_file.display(),
+            run.exit_file.display()
+        );
         if let Some(record) = self.store.tasks.iter_mut().find(|t| t.id == task.id) {
             record.run = Some(run);
             record.runner_label.clone_from(&prepared.runner_label);
@@ -1029,6 +1198,105 @@ impl HubPane {
         Ok(())
     }
 
+    /// Switches a failed single-file CLI task to the built-in resumable HTTP downloader.
+    ///
+    /// Persists `BuiltinHttp` plus `run = None` before launching so a desktop restart pauses the
+    /// task and a manual resume continues from the retained `.part` file instead of retrying CLI.
+    fn switch_task_to_http_fallback(
+        &mut self,
+        task: &DownloadTask,
+        trigger: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(expected) = task.files.first() else {
+            log::warn!(
+                "hub http fallback skipped: task={} trigger={} reason=no-expected-files",
+                task.id,
+                trigger
+            );
+            return false;
+        };
+        if task.files.len() != 1 {
+            log::info!(
+                "hub http fallback skipped: task={} trigger={} files={} reason=multi-file-not-supported-by-http",
+                task.id,
+                trigger,
+                task.files.len()
+            );
+            return false;
+        }
+        if self
+            .active_http
+            .as_ref()
+            .is_some_and(|active| active.task_id == task.id)
+        {
+            log::debug!(
+                "hub http fallback skipped: task={} trigger={} reason=http-already-active",
+                task.id,
+                trigger
+            );
+            return false;
+        }
+        let file = HubFile {
+            filename: expected.filename.clone(),
+            size_bytes: expected.size_bytes,
+            sha256: expected.expected_sha256.clone(),
+            download_url: expected.download_url.clone(),
+        };
+        if self
+            .active_cli
+            .as_ref()
+            .is_some_and(|cli| cli.task_id == task.id)
+        {
+            self.active_cli = None;
+        }
+        cleanup_run_artifacts(&task.local_dir);
+        let removed = cleanup_cli_partials_for_http(task);
+        let existing_part_bytes = http_part_bytes_for_task(task);
+        let Some(record) = self
+            .store
+            .tasks
+            .iter_mut()
+            .find(|record| record.id == task.id)
+        else {
+            log::warn!(
+                "hub http fallback skipped: task={} trigger={} reason=store-record-missing",
+                task.id,
+                trigger
+            );
+            return false;
+        };
+        let old_downloader = record.downloader;
+        let old_runner = record.runner_label.clone();
+        let old_run = record.run.clone();
+        let new_runner = downloader_label(DownloaderKind::BuiltinHttp).to_owned();
+        if !apply_http_fallback_state(record) {
+            log::warn!(
+                "hub http fallback skipped: task={} trigger={} reason=apply-state-rejected",
+                task.id,
+                trigger
+            );
+            return false;
+        }
+        record.runner_label.clone_from(&new_runner);
+        log::info!(
+            "hub http fallback: task={} trigger={} old_downloader={:?} old_runner={} old_pid={:?} old_job={:?} removed_cli_artifacts={:?} existing_part_bytes={} new_downloader=BuiltinHttp new_runner={}",
+            task.id,
+            trigger,
+            old_downloader,
+            old_runner,
+            old_run.as_ref().map(|run| run.pid),
+            old_run.as_ref().map(|run| run.job_name.as_str()),
+            removed,
+            existing_part_bytes,
+            new_runner
+        );
+        self.persist_store();
+        self.notice = Some(t!("hub.cli_fallback_http").into_owned());
+        self.launch_http_for_task(task.id.clone(), &file, cx);
+        true
+    }
+
     fn launch_http_for_task(&mut self, task_id: String, file: &HubFile, cx: &mut Context<Self>) {
         let Some(local_dir) = self
             .store
@@ -1046,6 +1314,19 @@ impl HubPane {
             .filter(|s| !s.is_empty())
             .unwrap_or(&file.filename);
         let dest = local_dir.join(sanitize_segment(file_leaf));
+        let existing_part_bytes = {
+            let mut part = dest.as_os_str().to_os_string();
+            part.push(".part");
+            std::fs::metadata(&part).map_or(0, |meta| meta.len())
+        };
+        log::info!(
+            "hub http launch: task={} filename={} dest={} existing_part_bytes={} url={}",
+            task_id,
+            file_leaf,
+            dest.display(),
+            existing_part_bytes,
+            redact_url_for_log(&file.download_url)
+        );
         let cancel = Arc::new(AtomicBool::new(false));
         let sink = Arc::clone(&self.pending_progress);
 
@@ -1092,9 +1373,21 @@ impl HubPane {
         // The named job kills the whole tree, including MSYS descendants that reparented away
         // from the wrapper PID; fall back to taskkill for legacy records without a job name.
         let job_terminated = terminate_job(&run.job_name);
-        if !job_terminated && process_is_same(run.pid, run.process_created_unix_ms) {
-            let _ = terminate_process_tree(run.pid);
-        }
+        let tree_fallback_killed =
+            if !job_terminated && process_is_same(run.pid, run.process_created_unix_ms) {
+                terminate_process_tree(run.pid)
+            } else {
+                false
+            };
+        log::info!(
+            "hub detached stop: task={} requested_status={:?} pid={} job={} job_terminated={} tree_fallback_killed={}",
+            task_id,
+            status,
+            run.pid,
+            run.job_name,
+            job_terminated,
+            tree_fallback_killed
+        );
         if let Some(task) = self.store.tasks.iter_mut().find(|task| task.id == task_id) {
             task.status = status;
             task.error = None;
@@ -2390,6 +2683,40 @@ const fn downloader_label(kind: DownloaderKind) -> &'static str {
         DownloaderKind::ModelScopeCli => "modelscope CLI / uvx",
         DownloaderKind::BuiltinHttp => "内置 HTTP 断点续传",
     }
+}
+
+fn http_part_path_for_task(task: &DownloadTask) -> Option<PathBuf> {
+    let expected = task.files.first()?;
+    let leaf = expected
+        .filename
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&expected.filename);
+    let mut part = task.local_dir.join(sanitize_segment(leaf)).into_os_string();
+    part.push(".part");
+    Some(PathBuf::from(part))
+}
+
+fn http_part_bytes_for_task(task: &DownloadTask) -> u64 {
+    http_part_path_for_task(task)
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |meta| meta.len())
+}
+
+fn redact_url_for_log(raw: &str) -> String {
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return without_query.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}{path}")
 }
 
 fn now_unix_ms() -> u64 {

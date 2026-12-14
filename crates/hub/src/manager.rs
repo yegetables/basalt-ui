@@ -380,6 +380,42 @@ pub fn detect_external_files_ready(task: &DownloadTask) -> bool {
     })
 }
 
+/// Removes incomplete CLI artifacts beside expected files before switching to HTTP fallback.
+///
+/// Only files that belong to the task's expected artifacts are touched: `.aria2` control files
+/// and the incomplete target/sparse files themselves. `.part` sidecars are deliberately
+/// preserved because they are the built-in HTTP downloader's resume checkpoint.
+#[must_use]
+pub fn cleanup_cli_partials_for_http(task: &DownloadTask) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for expected in &task.files {
+        let leaf = Path::new(&expected.filename)
+            .file_name()
+            .map_or_else(|| Path::new(&expected.filename), Path::new);
+        let mut candidates = vec![
+            task.local_dir.join(&expected.filename),
+            task.local_dir.join(leaf),
+        ];
+        candidates.sort();
+        candidates.dedup();
+        for candidate in candidates {
+            if is_placeholder(&candidate) {
+                continue;
+            }
+            let mut aria2 = candidate.as_os_str().to_os_string();
+            aria2.push(".aria2");
+            let aria2_path = PathBuf::from(aria2);
+            if aria2_path.is_file() && fs::remove_file(&aria2_path).is_ok() {
+                removed.push(aria2_path);
+            }
+            if candidate.is_file() && fs::remove_file(&candidate).is_ok() {
+                removed.push(candidate);
+            }
+        }
+    }
+    removed
+}
+
 /// Hashes the artifacts of `task` and maps the result onto a [`HashCheckOutcome`].
 ///
 /// Files are looked up by their expected name first and by the leaf name of that path second.
@@ -533,6 +569,37 @@ mod tests {
         );
         fs::remove_file(dir.join("model.basalt.part")).expect("remove part sidecar");
         assert!(detect_external_files_ready(&task), "sidecars removed");
+    }
+
+    #[test]
+    fn http_fallback_cleanup_removes_cli_partials_but_preserves_part_and_unrelated_files() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let local_dir = temp.path();
+        let mut nested = ExpectedFile::new("nested/model.basalt", "http://x/model.basalt");
+        nested.size_bytes = Some(5);
+        let task = task_in(local_dir, vec![nested]);
+
+        write_file(&local_dir.join("nested").join("model.basalt"), b"sparse");
+        write_file(&local_dir.join("nested").join("model.basalt.aria2"), b"ctl");
+        write_file(&local_dir.join("model.basalt"), b"leaf-sparse");
+        write_file(&local_dir.join("model.basalt.aria2"), b"ctl");
+        write_file(&local_dir.join("model.basalt.part"), b"partial");
+        write_file(&local_dir.join("unrelated.bin"), b"keep");
+
+        let removed = cleanup_cli_partials_for_http(&task);
+        assert!(removed.contains(&local_dir.join("nested").join("model.basalt")));
+        assert!(removed.contains(&local_dir.join("nested").join("model.basalt.aria2")));
+        assert!(removed.contains(&local_dir.join("model.basalt")));
+        assert!(removed.contains(&local_dir.join("model.basalt.aria2")));
+        assert!(!local_dir.join("nested").join("model.basalt").exists());
+        assert!(!local_dir.join("nested").join("model.basalt.aria2").exists());
+        assert!(!local_dir.join("model.basalt").exists());
+        assert!(!local_dir.join("model.basalt.aria2").exists());
+        assert!(
+            local_dir.join("model.basalt.part").exists(),
+            "HTTP resume checkpoint must be preserved"
+        );
+        assert!(local_dir.join("unrelated.bin").exists());
     }
 
     #[test]

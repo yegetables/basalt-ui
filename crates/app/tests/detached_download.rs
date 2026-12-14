@@ -12,11 +12,12 @@ use basalt_engines::toolchain::{
 };
 use basalt_hub::manager::{
     DetachedRun, DownloadTask, DownloaderKind, ExpectedFile, HashVerifyState, TaskStatus,
-    detect_external_files_ready, verify_task_hashes,
+    cleanup_cli_partials_for_http, detect_external_files_ready, verify_task_hashes,
 };
 use basalt_hub::runs::{
-    RunDecision, cleanup_run_artifacts, read_exit_code, read_log_tail, reconcile_task, run_dir,
-    run_exit_path, run_job_name, run_log_path, run_script_path,
+    RunDecision, apply_http_fallback_state, cleanup_run_artifacts, read_exit_code, read_log_tail,
+    reconcile_task, run_dir, run_exit_path, run_job_name, run_log_path, run_script_path,
+    should_fallback_to_http,
 };
 use basalt_platform::job::{
     is_pid_alive, process_creation_unix_ms, process_is_same, spawn_detached_command, terminate_job,
@@ -261,4 +262,42 @@ fn in_progress_wrapper_is_adopted_and_pause_kills_the_whole_tree() {
     );
     assert!(sidecar.is_file(), "sidecar kept for resume");
     assert!(!run_exit_path(&harness.task.local_dir).exists());
+}
+
+#[test]
+fn failed_detached_wrapper_is_eligible_for_http_fallback_and_cleans_cli_partials() {
+    let script = "#!/usr/bin/env bash\necho 'simulated CLI failure' >&2\nexit 7\n";
+    let Some(harness) = start_fake_download(script) else {
+        return;
+    };
+    let run = harness.task.run.as_ref().expect("run record");
+    assert!(
+        wait_until(10_000, || read_exit_code(&run.exit_file).is_some()),
+        "failing wrapper must write its exit marker"
+    );
+    assert_eq!(read_exit_code(&run.exit_file), Some(7));
+    assert!(wait_until(5_000, || !process_is_same(
+        run.pid,
+        run.process_created_unix_ms
+    )));
+    let decision = reconcile_task(&harness.task, false).expect("decision");
+    assert_eq!(decision, RunDecision::Paused { exit_code: Some(7) });
+    assert!(should_fallback_to_http(&harness.task, decision));
+
+    let stale = harness.local_dir.join("model.basalt");
+    let sidecar = harness.local_dir.join("model.basalt.aria2");
+    fs::write(&stale, b"incomplete sparse file").expect("write stale target");
+    fs::write(&sidecar, b"aria2 control").expect("write stale sidecar");
+    let removed = cleanup_cli_partials_for_http(&harness.task);
+    assert!(removed.contains(&stale));
+    assert!(removed.contains(&sidecar));
+    assert!(!stale.exists());
+    assert!(!sidecar.exists());
+
+    let mut fallback = harness.task.clone();
+    assert!(apply_http_fallback_state(&mut fallback));
+    assert_eq!(fallback.downloader, DownloaderKind::BuiltinHttp);
+    assert_eq!(fallback.status, TaskStatus::Downloading);
+    assert!(fallback.run.is_none());
+    assert!(fallback.error.is_none());
 }

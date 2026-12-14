@@ -130,6 +130,13 @@ where
 
     let part_path = part_path_for(dest_path);
     let existing_len = fs::metadata(&part_path).map_or(0, |m| m.len());
+    if existing_len > 0 {
+        log::info!(
+            "http download resume: dest={} existing_part_bytes={}",
+            dest_path.display(),
+            existing_len
+        );
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -159,6 +166,26 @@ where
         let total_bytes = resp
             .content_length()
             .map(|len| len.saturating_add(start_offset));
+        if append {
+            log::info!(
+                "http download resumed with Range: dest={} start_offset={} total_bytes={:?}",
+                dest_path.display(),
+                start_offset,
+                total_bytes
+            );
+        } else if existing_len > 0 {
+            log::warn!(
+                "http download server ignored Range: dest={} discarded_part_bytes={} restarting_from=0",
+                dest_path.display(),
+                existing_len
+            );
+        } else {
+            log::debug!(
+                "http download started: dest={} total_bytes={:?}",
+                dest_path.display(),
+                total_bytes
+            );
+        }
 
         let mut file = if append {
             OpenOptions::new().append(true).open(&part_path)?
@@ -211,6 +238,11 @@ where
             fs::remove_file(dest_path)?;
         }
         fs::rename(&part_path, dest_path)?;
+        log::info!(
+            "http download completed: dest={} bytes={}",
+            dest_path.display(),
+            downloaded
+        );
 
         on_progress(DownloadProgress {
             downloaded_bytes: downloaded,
@@ -225,6 +257,16 @@ where
     match result {
         Ok(()) => Ok(dest_path.to_path_buf()),
         Err(err) => {
+            match &err {
+                HubError::Cancelled => log::info!(
+                    "http download cancelled; partial kept for resume: dest={}",
+                    dest_path.display()
+                ),
+                _ => log::warn!(
+                    "http download failed; partial kept for resume: dest={} error={err}",
+                    dest_path.display()
+                ),
+            }
             let stage = match &err {
                 HubError::Cancelled => DownloadStage::Cancelled,
                 _ => DownloadStage::Failed,

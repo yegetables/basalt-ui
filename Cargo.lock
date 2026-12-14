@@ -603,6 +603,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "log",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
