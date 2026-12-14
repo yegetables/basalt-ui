@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Manual "Check for updates" no longer starts a download automatically; only the scheduled daily automatic check installs automatically when the auto-download toggle is enabled.
+- Windows update ZIP extraction (self-update and Basalt engine updater) now passes `Expand-Archive` paths through environment variables instead of `$args`, fixing empty `LiteralPath` failures.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

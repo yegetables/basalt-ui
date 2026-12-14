@@ -681,15 +681,17 @@ fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
 
     #[cfg(windows)]
     if is_zip {
+        // PowerShell `-Command` does not expose trailing arguments as `$args`; pass the
+        // archive/destination paths through environment variables so spaces/quotes are safe.
         let mut cmd = Command::new("powershell.exe");
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+            "Expand-Archive -LiteralPath $env:BASALT_UI_UPDATE_ARCHIVE -DestinationPath $env:BASALT_UI_UPDATE_DEST -Force",
         ])
-        .arg(archive)
-        .arg(dest_dir);
+        .env("BASALT_UI_UPDATE_ARCHIVE", archive)
+        .env("BASALT_UI_UPDATE_DEST", dest_dir);
         hide_console_window(&mut cmd);
         let output = cmd
             .output()
