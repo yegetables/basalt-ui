@@ -14,4 +14,6 @@ mod preset_bar;
 mod presets;
 mod render;
 mod settings_actions;
+mod settings_cards;
+mod settings_page;
 mod workbench;
