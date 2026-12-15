@@ -123,6 +123,9 @@ pub struct EditableBasaltConfig {
     pub gpu_mode: String,
     /// Optional maximum context length (`engine.max-context` or `models[0].max-context`).
     pub max_context: String,
+    /// Optional KV pool mode (`engine.kv-pool` or `models[0].kv-pool`: `true`/`on`, `full`,
+    /// or a token count like `32k`, `1M`, `300000`; empty = engine default `true`).
+    pub kv_pool: String,
     /// Optional prefill chunk size (`engine.prefill`).
     pub prefill: String,
     /// Optional KV-cache dtype (`models[0].kv`: `fp16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k8v5`).
@@ -233,12 +236,21 @@ impl EditableBasaltConfig {
                 from_model
             }
         };
+        let kv_pool = {
+            let from_model = read_model("kv-pool");
+            if from_model.is_empty() {
+                read_engine("kv-pool")
+            } else {
+                from_model
+            }
+        };
 
         Self {
             alias: read_model("alias"),
             gpu: read_model("gpu"),
             gpu_mode: read_model("gpu-mode"),
             max_context,
+            kv_pool,
             prefill: read_engine("prefill"),
             kv: read_model("kv"),
             drafter: read_model("drafter"),
@@ -335,6 +347,7 @@ impl EditableBasaltConfig {
         // Ensure `engine` block exists when any engine field is populated.
         let has_engine_fields = !self.expert_cache.trim().is_empty()
             || !self.max_context.trim().is_empty()
+            || !self.kv_pool.trim().is_empty()
             || !self.prefill.trim().is_empty()
             || !self.resident_budget_gib.trim().is_empty()
             || self.mmap_experts.is_some()
@@ -352,6 +365,7 @@ impl EditableBasaltConfig {
                 if engine_obj.contains_key("max-context") || !model_has_max_context {
                     set_optional_number(engine_obj, "max-context", &self.max_context);
                 }
+                set_optional_kv_pool(engine_obj, "kv-pool", &self.kv_pool);
             }
         }
 
@@ -400,6 +414,9 @@ impl EditableBasaltConfig {
                     if model_obj.contains_key("max-context") {
                         set_optional_number(model_obj, "max-context", &self.max_context);
                     }
+                    if model_obj.contains_key("kv-pool") {
+                        set_optional_kv_pool(model_obj, "kv-pool", &self.kv_pool);
+                    }
                 }
             }
         }
@@ -435,6 +452,42 @@ fn set_optional_number(map: &mut serde_json::Map<String, serde_json::Value>, key
             key.to_owned(),
             serde_json::Value::String(trimmed.to_owned()),
         );
+    }
+}
+
+/// Maps a kv-pool value to its Basalt 0.8 JSON type: `true`/`on` and `false`/`off` become
+/// booleans (legacy `false` is kept verbatim so validation can flag it), `full` becomes the
+/// string `"full"`, plain digits become an integer, and counts like `32k`/`1M` stay strings.
+fn parse_kv_pool_json_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on") {
+        return serde_json::Value::Bool(true);
+    }
+    if trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off") {
+        return serde_json::Value::Bool(false);
+    }
+    if trimmed.eq_ignore_ascii_case("full") {
+        return serde_json::Value::String("full".to_owned());
+    }
+    if !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = trimmed.parse::<u64>()
+    {
+        return serde_json::Value::Number(n.into());
+    }
+    serde_json::Value::String(trimmed.to_owned())
+}
+
+fn set_optional_kv_pool(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    raw: &str,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_owned(), parse_kv_pool_json_value(trimmed));
     }
 }
 
@@ -583,6 +636,7 @@ fn classify_cli_flag(flag_name: &str) -> Option<FlagSpec> {
 
         // Engine-level fields
         "max-context" => Some(FlagSpec::Value(ConfigBlock::Engine, "max-context")),
+        "kv-pool" => Some(FlagSpec::Value(ConfigBlock::Engine, "kv-pool")),
         "expert-cache" => Some(FlagSpec::Value(ConfigBlock::Engine, "expert-cache")),
         "prefill" => Some(FlagSpec::Value(ConfigBlock::Engine, "prefill")),
         "resident-budget-gib" => Some(FlagSpec::Value(ConfigBlock::Engine, "resident-budget-gib")),
@@ -612,8 +666,6 @@ fn classify_cli_flag(flag_name: &str) -> Option<FlagSpec> {
         "cost-out" => Some(FlagSpec::Value(ConfigBlock::Server, "cost-out")),
         "cost-cache-write" => Some(FlagSpec::Value(ConfigBlock::Server, "cost-cache-write")),
         "cost-cache-hit" => Some(FlagSpec::Value(ConfigBlock::Server, "cost-cache-hit")),
-        "kv-pool" => Some(FlagSpec::SwitchTrue(ConfigBlock::Server, "kv-pool")),
-        "no-kv-pool" => Some(FlagSpec::SwitchFalse(ConfigBlock::Server, "kv-pool")),
         "debug" => Some(FlagSpec::SwitchTrue(ConfigBlock::Server, "debug")),
         "request-lines" => Some(FlagSpec::SwitchTrue(ConfigBlock::Server, "request-lines")),
         "lazy" => Some(FlagSpec::SwitchTrue(ConfigBlock::Server, "lazy")),
@@ -631,6 +683,9 @@ fn parse_scalar_json_value(key: &str, raw: &str) -> serde_json::Value {
     let trimmed = raw.trim();
     if matches!(key, "model" | "alias" | "gpu" | "host") {
         return serde_json::Value::String(trimmed.to_owned());
+    }
+    if key == "kv-pool" {
+        return parse_kv_pool_json_value(trimmed);
     }
     if trimmed.eq_ignore_ascii_case("true") {
         return serde_json::Value::Bool(true);

@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Config Studio and CLI config merging now follow Basalt 0.8.0 `kv-pool` semantics: `kv-pool` is written as an engine/model setting accepting `true`/`on`, `full`, or a token count (`32k`, `1M`, `300000`) instead of a `server` switch, `--kv-pool full`/`32k`/`300000` values are absorbed instead of leaking into remaining CLI arguments, and `--no-kv-pool` is left for the engine to judge rather than rewritten to `false`; Config Studio exposes a KV pool input and preset dropdown, rejects legacy `false`/`off` with migration guidance, validates token counts, and warns when `full` is paired with a large `max-context`.
 - While the engine is Ready or Starting, unknown or mistyped `model` aliases now return 400 `model_not_found` with the available alias list instead of 409 `model_conflict`; known but non-running aliases still return 409 without hot-switching.
 - UI diagnostic logs are persisted to `data/logs/basalt-ui.log` in addition to stderr (8 MiB startup rotation to `basalt-ui.log.1`, fail-open fallback to stderr-only), so hub fallback/resume and startup recovery trails remain inspectable after GUI runs.
 - Monitor request-table column visibility selections are now persisted in `profile/settings.json` and restored after restart.

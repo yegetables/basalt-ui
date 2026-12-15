@@ -28,6 +28,7 @@
 
 ### 修复
 
+- 配置工作室与 CLI 配置合并现在遵循 Basalt 0.8.0 的 `kv-pool` 语义：`kv-pool` 作为 engine/model 字段写入，接受 `true`/`on`、`full` 或 token 数（`32k`、`1M`、`300000`），不再写成 `server` 开关；`--kv-pool full`/`32k`/`300000` 的值会被正确吸收而不再泄漏到剩余命令行参数；`--no-kv-pool` 交给引擎自行判定而不再改写为 `false`。配置工作室新增 KV 池输入框与预设下拉，拒绝旧配置的 `false`/`off` 并给出迁移提示，校验 token 数，并在 `full` 搭配较大 `max-context` 时给出显存警告。
 - 引擎处于 Ready 或 Starting 时，未知或拼写错误的 `model` 别名现在返回 400 `model_not_found` 并列出可用 alias，而不是 409 `model_conflict`；已知但未运行的 alias 仍返回 409 且不热切换。
 - UI 诊断日志除 stderr 外同时持久化到 `data/logs/basalt-ui.log`（启动时超过 8 MiB 轮转到 `basalt-ui.log.1`，不可用时降级为仅 stderr），便于 GUI 运行后复盘 hub 回退/续传与启动恢复过程。
 - 监控页请求记录表的列显示勾选现在会持久化到 `profile/settings.json`，重启后自动恢复。
