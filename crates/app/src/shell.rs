@@ -1,6 +1,7 @@
 //! Shell-side split of `BasaltShell`: construction, the lightweight UI polling
-//! loop, shell maintenance, and the root render dispatch.
+//! loop, engine and Python env methods, and the root render dispatch.
 mod construct;
+mod engine;
 mod event_loop;
 mod maintenance;
 mod render;
