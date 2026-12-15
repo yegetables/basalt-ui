@@ -18,7 +18,7 @@ Basalt UI 采用分层 Rust Workspace 架构。**每个 crate 仅在对应功能
 | `basalt-engines` | 纯描述式 `Engine` 契约 + **Basalt** 一等公民适配器 + 进程监管、健康轮询、日志采集；`basalt_config.json` v2 生成、引号感知的自定义启动参数、Python venv/依赖安装（uv 优先）、CLI 工具链探测与多源下载器（进程内执行器 + 外挂包装脚本生成器）、Basalt 发行版更新器（gh CLI 优先，HTTPS 回退）、Basalt UI 自更新器（GitHub Releases 检测带超时、镜像感知的分阶段下载、SHA-256 校验）；预留 `llama.cpp` 等后续扩展 | `basalt-core`、`basalt-platform` |
 | `basalt-gateway` | 本机 HTTP API 服务，默认绑定 `127.0.0.1:15554`：OpenAI Chat 兼容 `/v1/models` 与 `/v1/chat/completions`（支持流式 SSE）、`/health` 探活、Bearer API Key 鉴权与逐请求遥测（JSON 导出）；可选 `ModelHost` 回调支持按别名按需自动加载、请求成功/活动追踪与按引擎状态最小化 `/v1/models`；另含后台 HTTP 客户端（模型发现、流式对话、图片附件），供内置对话页使用 | `basalt-core`、`basalt-engines` |
 | `basalt-hub` | HF Mirror（默认）/ Hugging Face / ModelScope 模型检索、仅读文件头的显存预检、断点续传与 SHA-256 校验下载、持久化下载管理与外挂运行记录/对账（纯证据判定规则）、识别 `.aria2`/`.part` 旁文件的外部投喂检测与日志尾部读取 | `basalt-core` |
-| `basalt-app` | 桌面应用主程序：GPUI 窗口、侧边栏导航、视图状态、后台任务调度与可执行入口；内置对话页、网关监控页、模型中心、Basalt 配置编辑器与设置页（含 API 模型别名/自动加载默认/空闲自动卸载、API 模型说明面板，以及软件自更新与关于） | 以上全部 |
+| `basalt-app` | 桌面应用主程序：GPUI 窗口、侧边栏导航、视图状态、后台任务调度与可执行入口；内置对话页、网关监控页、模型中心、Basalt 配置编辑器、设置页与模型页（API 模型面板位于模型页且仅覆盖已添加到模型库的模型：别名/自动加载默认/空闲自动卸载，另有 API 模型说明面板；以及软件自更新与关于） | 以上全部 |
 
 `basalt-app` 拆分为库（`basalt_app`）+ 极薄的 `main.rs`（仅调用 `basalt_app::run()`），便于集成测试直接覆盖应用逻辑。
 
@@ -48,6 +48,7 @@ Basalt UI 采用分层 Rust Workspace 架构。**每个 crate 仅在对应功能
 - 可选 Bearer API Key 鉴权：命名密钥在设置中管理，开启后未携带有效密钥的请求一律拒绝。
 - 每次请求记录可复现遥测（端点快照、Token 计数、TTFT / 解码速度），可导出 JSON 供内置监控页使用。
 - API 模型别名是按模型内容 hash 索引的共享标签（`profile/models.json` + `profile/api_models.json`）；每个别名最多绑定一个自动加载默认模型，配置文件里的 `models[0].alias` 与面板/工作台及外部直接编辑保持双向同步。
+- API 模型面板位于模型页且只收录持久化模型库中的模型：仅用户主动添加的模型（扫描结果点「添加」、导入或 Hub 下载）进入 hash 索引，未添加的扫描文件与配置引用一律不出现；启动时清理模型库之外的索引/存储条目，从模型库移除条目时同步清理其别名/自动加载默认——共享内容 hash 会保留到最后一个路径被移除。
 - `POST /v1/chat/completions` 必须精确匹配别名（仅忽略大小写），只在引擎空闲或失败时按模型当前默认配置（`.launch.json` → 默认预设/config 路径 → 自动默认）按当前网关端口重新生成并自动加载。加载为 single-flight，等待上限 180 秒；正在加载或运行其他模型时返回明确冲突，不热切换。
 - `GET /v1/models` 按状态最小化返回：Ready 原样透传 Basalt 引擎响应；Idle/Failed 只列启用了自动加载默认的别名；Starting 只列正在加载的模型；不注入任何自定义 `x_basalt` 字段。
 - 仅 `/v1/chat/completions` 完成计入活动。空闲自动卸载默认 30 分钟（关闭 / 5 / 15 / 30 / 60），仅当无 in-flight 请求时停止引擎；成功请求（2xx 且 prompt 与 completion token 均为正）只更新界面展示的最近成功时间。

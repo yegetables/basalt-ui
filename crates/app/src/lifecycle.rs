@@ -214,7 +214,7 @@ pub(crate) struct ApiRuntime {
     inner: Arc<RuntimeInner>,
 }
 
-/// One row shown in the API models settings panel.
+/// One row shown in the API models panel on the Models page.
 #[derive(Clone, Debug)]
 pub(crate) struct ApiModelRow {
     /// Lowercase content hash.
@@ -632,12 +632,101 @@ impl ApiRuntime {
         );
     }
 
-    /// Enqueues background model hashing plus a config alias resync on startup.
+    /// Prunes the index/store down to the startup model library, then enqueues background
+    /// model hashing plus a config alias resync.
     pub(crate) fn enqueue_startup_sync(&self, model_paths: Vec<PathBuf>) {
+        self.prune_to_library(&model_paths);
         if !model_paths.is_empty() {
             self.enqueue_index(model_paths);
         }
         self.enqueue_sync_configs();
+    }
+
+    /// Drops index entries whose path is outside `library_paths`, then prunes store
+    /// aliases and auto-load defaults whose hash no longer exists in the remaining
+    /// index (hash comparison is case-insensitive). Persists and bumps the generation
+    /// only when something changed. Synchronous so the startup config resync always
+    /// observes the pruned state.
+    fn prune_to_library(&self, library_paths: &[PathBuf]) {
+        let library_keys: BTreeSet<String> =
+            library_paths.iter().map(|path| path_key(path)).collect();
+        let index_changed = {
+            let mut index = self.inner.index.lock();
+            index.retain_paths(&library_keys)
+        };
+        let live_hashes: BTreeSet<String> = {
+            let index = self.inner.index.lock();
+            index
+                .models
+                .values()
+                .map(|entry| entry.sha256.to_ascii_lowercase())
+                .collect()
+        };
+        let store_changed = {
+            let mut store = self.inner.store.lock();
+            store.retain_hashes(&live_hashes)
+        };
+        if index_changed {
+            let index = self.inner.index.lock();
+            if let Err(err) = self.inner.save_index(&index) {
+                log::warn!("failed to save pruned models.json: {err}");
+            }
+        }
+        if store_changed {
+            let store = self.inner.store.lock();
+            if let Err(err) = self.inner.save_store(&store) {
+                log::warn!("failed to save pruned api_models.json: {err}");
+            }
+        }
+        if index_changed || store_changed {
+            self.inner.bump();
+        }
+    }
+
+    /// Removes one model-library path from the index and, when no remaining index entry
+    /// shares its content hash, from the alias store (entry plus bound auto-load
+    /// defaults). Persists both files and bumps the generation so the UI refreshes.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "index and store are mutated and persisted under separate short lock scopes"
+    )]
+    pub(crate) fn remove_library_model(&self, path: &Path) {
+        let key = path_key(path);
+        let removed = {
+            let mut index = self.inner.index.lock();
+            match index.models.remove(&key) {
+                Some(entry) => {
+                    let hash = entry.sha256.to_ascii_lowercase();
+                    let shared = index
+                        .models
+                        .values()
+                        .any(|other| other.sha256.eq_ignore_ascii_case(&hash));
+                    Some((hash, shared))
+                }
+                None => None,
+            }
+        };
+        let Some((hash, shared)) = removed else {
+            return;
+        };
+        let mut store_changed = false;
+        if !shared {
+            let mut store = self.inner.store.lock();
+            store_changed = store.remove_hash(&hash);
+        }
+        {
+            let index = self.inner.index.lock();
+            if let Err(err) = self.inner.save_index(&index) {
+                log::warn!("failed to save models.json after library removal: {err}");
+            }
+        }
+        if store_changed {
+            let store = self.inner.store.lock();
+            if let Err(err) = self.inner.save_store(&store) {
+                log::warn!("failed to save api_models.json after library removal: {err}");
+            }
+        }
+        self.inner.bump();
     }
 
     /// Enqueues background hashing/indexing for model files.
@@ -708,7 +797,7 @@ impl ApiRuntime {
         Ok(())
     }
 
-    /// Returns all indexed models joined with their alias state for the settings panel.
+    /// Returns all indexed models joined with their alias state for the API models panel.
     #[must_use]
     pub(crate) fn ui_rows(&self) -> Vec<ApiModelRow> {
         let entries: Vec<ModelIndexEntry> =
@@ -827,9 +916,10 @@ impl ApiRuntime {
                 return;
             }
         };
+        // Unindexed models (outside the model library) are ignored: config events must
+        // not pull them back into the index or the store.
         let hash = { sha256_from_index(&self.inner.index.lock(), &model_path) };
         let Some(hash) = hash else {
-            self.enqueue_index(vec![model_path]);
             return;
         };
         let changed = {
@@ -1864,23 +1954,11 @@ impl ApiRuntime {
         }
     }
 
+    /// Syncs stored aliases back into config JSONs. Only models already present in the
+    /// index take part; config-referenced models that were never added to the library
+    /// are skipped without touching their config or the store.
     fn resync_all_configs(&self) {
         let candidates = self.config_candidates();
-        let mut missing_models = Vec::new();
-        for cfg in &candidates {
-            if let Some(model_path) = read_config_model_path(cfg) {
-                let indexed = {
-                    let index = self.inner.index.lock();
-                    sha256_from_index(&index, &model_path).is_some()
-                };
-                if !indexed && model_path.is_file() {
-                    missing_models.push(model_path);
-                }
-            }
-        }
-        for path in missing_models {
-            let _ = self.index_single_path(&path);
-        }
         let snapshot: Vec<(PathBuf, PathBuf)> = candidates
             .into_iter()
             .filter_map(|cfg| read_config_model_path(&cfg).map(|model| (cfg, model)))
@@ -3401,5 +3479,223 @@ mod tests {
         assert_eq!(row.default_model.as_ref().expect("default").name, "model-b");
         assert_eq!(row.actual_model.as_ref().expect("actual").name, "model-a");
         assert!(row.actual_config.contains("differs from default model"));
+    }
+
+    #[test]
+    fn startup_sync_prunes_index_and_store_to_library() {
+        let env = TestEnv::new();
+        let model_lib = env.add_model("m-lib", b"lib-bytes");
+        let model_legacy = env.add_model("m-legacy", b"legacy-bytes");
+
+        let mut index = ModelIndex::default();
+        let mut store = ApiModelsStore::default();
+        let mut hashes: BTreeMap<&str, String> = BTreeMap::new();
+        for (path, stem, alias) in [
+            (&model_lib, "m-lib", "lib-alias"),
+            (&model_legacy, "m-legacy", "legacy-alias"),
+        ] {
+            let entry = build_index_entry(path).expect("index entry");
+            let hash = entry.sha256.to_ascii_lowercase();
+            index.upsert(entry);
+            store.ensure_entry(&hash, Some(alias), stem);
+            store.set_default(alias, Some(&hash));
+            hashes.insert(stem, hash);
+        }
+        let lib_hash = hashes["m-lib"].clone();
+        let legacy_hash = hashes["m-legacy"].clone();
+        env.runtime.inner.index.lock().clone_from(&index);
+        env.runtime.inner.store.lock().clone_from(&store);
+        index
+            .save_to_path(&env.profile_dir.join("models.json"))
+            .expect("save index");
+        store
+            .save_to_path(&env.profile_dir.join("api_models.json"))
+            .expect("save store");
+
+        let gen_before = env.runtime.generation();
+        env.runtime.enqueue_startup_sync(vec![model_lib.clone()]);
+        assert!(
+            env.runtime.generation() > gen_before,
+            "pruning must bump the generation"
+        );
+
+        // Only the library model survives in the index; the legacy hash loses its
+        // store entry and auto-load default.
+        assert!(env.runtime.hash_for_model_path(&model_lib).is_some());
+        assert!(env.runtime.hash_for_model_path(&model_legacy).is_none());
+        {
+            let store = env.runtime.inner.store.lock();
+            assert!(store.models.contains_key(&lib_hash));
+            assert!(!store.models.contains_key(&legacy_hash));
+            assert!(store.is_default_for("lib-alias", &lib_hash));
+            assert!(!store.is_default_for("legacy-alias", &legacy_hash));
+            drop(store);
+        }
+
+        // The persisted files match the pruned state.
+        let persisted_index = ModelIndex::load_from_path(&env.profile_dir.join("models.json"));
+        assert_eq!(persisted_index.models.len(), 1);
+        assert!(persisted_index.entry_by_path(&model_lib).is_some());
+        let persisted_store =
+            ApiModelsStore::load_from_path(&env.profile_dir.join("api_models.json"));
+        assert!(persisted_store.models.contains_key(&lib_hash));
+        assert!(!persisted_store.models.contains_key(&legacy_hash));
+        assert!(persisted_store.is_default_for("lib-alias", &lib_hash));
+        assert!(!persisted_store.is_default_for("legacy-alias", &legacy_hash));
+    }
+
+    #[test]
+    fn shared_content_hash_keeps_store_state_until_last_path_removed() {
+        let env = TestEnv::new();
+        let model_a = env.add_model("shared-a", b"same-bytes");
+        let model_b = env.add_model("shared-b", b"same-bytes");
+        env.index(&[model_a.clone(), model_b.clone()]);
+        let hash = env.hash(&model_a);
+        assert_eq!(hash, env.hash(&model_b));
+        env.runtime
+            .set_model_alias(&hash, "shared-alias")
+            .expect("shared alias");
+        env.runtime
+            .set_auto_default("shared-alias", Some(&hash))
+            .expect("default");
+
+        // Removing the first path drops its index entry but keeps the shared hash's
+        // alias and auto-load default.
+        env.runtime.remove_library_model(&model_a);
+        assert!(env.runtime.hash_for_model_path(&model_a).is_none());
+        assert!(env.runtime.hash_for_model_path(&model_b).is_some());
+        assert_eq!(env.alias(&model_b), "shared-alias");
+        assert!(env.row(&hash).is_auto_default);
+        {
+            let persisted_index = ModelIndex::load_from_path(&env.profile_dir.join("models.json"));
+            assert_eq!(persisted_index.models.len(), 1);
+            assert!(persisted_index.entry_by_path(&model_b).is_some());
+            let persisted_store =
+                ApiModelsStore::load_from_path(&env.profile_dir.join("api_models.json"));
+            assert!(persisted_store.models.contains_key(&hash));
+            assert!(persisted_store.is_default_for("shared-alias", &hash));
+        }
+
+        // Removing the last path drops the index entry and the store hash/default.
+        env.runtime.remove_library_model(&model_b);
+        assert!(env.runtime.ui_rows().is_empty());
+        let persisted_index = ModelIndex::load_from_path(&env.profile_dir.join("models.json"));
+        assert!(persisted_index.models.is_empty());
+        let persisted_store =
+            ApiModelsStore::load_from_path(&env.profile_dir.join("api_models.json"));
+        assert!(!persisted_store.models.contains_key(&hash));
+        assert!(!persisted_store.is_default_for("shared-alias", &hash));
+    }
+
+    #[test]
+    fn resync_all_configs_skips_config_models_outside_the_index() {
+        let env = TestEnv::new();
+        let model_lib = env.add_model("m-lib", b"lib");
+        let model_stray = env.add_model("m-stray", b"stray");
+        env.index(std::slice::from_ref(&model_lib));
+        let lib_hash = env.hash(&model_lib);
+        env.runtime
+            .set_model_alias(&lib_hash, "lib-alias")
+            .expect("alias");
+
+        let cfg_lib = env.write_config("lib.config.json", &model_lib, "stale-lib");
+        let cfg_stray = env.write_config("stray.config.json", &model_stray, "stray-alias");
+        let stray_before = std::fs::read_to_string(&cfg_stray).expect("read stray config");
+
+        env.runtime.resync_all_configs();
+
+        // The stray model is neither indexed nor stored, and its config stays untouched.
+        assert!(env.runtime.hash_for_model_path(&model_stray).is_none());
+        {
+            let index = env.runtime.inner.index.lock();
+            assert_eq!(index.models.len(), 1);
+        }
+        {
+            let store = env.runtime.inner.store.lock();
+            assert_eq!(store.models.len(), 1);
+            assert!(store.models.contains_key(&lib_hash));
+            drop(store);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&cfg_stray).expect("read stray config"),
+            stray_before
+        );
+
+        // The indexed model still syncs: its stale config alias is rewritten.
+        assert_eq!(env.alias(&model_lib), "lib-alias");
+        assert_eq!(read_config_alias(&cfg_lib).as_deref(), Some("lib-alias"));
+    }
+
+    #[test]
+    fn config_alias_event_ignores_models_outside_the_index() {
+        let env = TestEnv::new();
+        let model_lib = env.add_model("m-lib", b"lib");
+        let model_stray = env.add_model("m-stray", b"stray");
+        env.index(std::slice::from_ref(&model_lib));
+        let lib_hash = env.hash(&model_lib);
+
+        let cfg_stray = env.write_config("stray.config.json", &model_stray, "stray-alias");
+        env.runtime
+            .apply_config_alias_event(&cfg_stray, "external-stray", None);
+
+        assert!(env.runtime.hash_for_model_path(&model_stray).is_none());
+        {
+            let index = env.runtime.inner.index.lock();
+            assert_eq!(index.models.len(), 1);
+        }
+        {
+            let store = env.runtime.inner.store.lock();
+            assert_eq!(store.models.len(), 1);
+            assert!(store.models.contains_key(&lib_hash));
+            drop(store);
+        }
+        assert_eq!(
+            read_config_alias(&cfg_stray).as_deref(),
+            Some("stray-alias")
+        );
+    }
+
+    #[test]
+    fn remove_library_model_prunes_index_store_and_persistence() {
+        let env = TestEnv::new();
+        let model_a = env.add_model("rm-a", b"aaa");
+        let model_b = env.add_model("rm-b", b"bbb");
+        env.index(&[model_a.clone(), model_b.clone()]);
+        let hash_a = env.hash(&model_a);
+        let hash_b = env.hash(&model_b);
+        env.runtime
+            .set_model_alias(&hash_a, "alias-a")
+            .expect("alias a");
+        env.runtime
+            .set_auto_default("alias-a", Some(&hash_a))
+            .expect("default a");
+        env.runtime
+            .set_model_alias(&hash_b, "alias-b")
+            .expect("alias b");
+
+        env.runtime.remove_library_model(&model_a);
+
+        // The removed model disappears from the panel rows; the other model is intact.
+        let rows = env.runtime.ui_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hash, hash_b);
+        assert!(env.runtime.hash_for_model_path(&model_a).is_none());
+        assert!(env.runtime.hash_for_model_path(&model_b).is_some());
+
+        // Both profile files reflect the removal.
+        let persisted_index = ModelIndex::load_from_path(&env.profile_dir.join("models.json"));
+        assert_eq!(persisted_index.models.len(), 1);
+        assert!(persisted_index.entry_by_path(&model_b).is_some());
+        let persisted_store =
+            ApiModelsStore::load_from_path(&env.profile_dir.join("api_models.json"));
+        assert!(!persisted_store.models.contains_key(&hash_a));
+        assert!(!persisted_store.is_default_for("alias-a", &hash_a));
+        assert!(persisted_store.models.contains_key(&hash_b));
+        assert_eq!(persisted_store.models[&hash_b].alias, "alias-b");
+
+        // A second removal of the same path is a harmless no-op.
+        env.runtime.remove_library_model(&model_a);
+        let persisted_index = ModelIndex::load_from_path(&env.profile_dir.join("models.json"));
+        assert_eq!(persisted_index.models.len(), 1);
     }
 }
