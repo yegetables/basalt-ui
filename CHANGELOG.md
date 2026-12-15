@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows update ZIP extraction (self-update and Basalt engine updater) now passes `Expand-Archive` paths through environment variables instead of `$args`, fixing empty `LiteralPath` failures.
 - Basalt engine update checking/downloading now prefers `browser_download_url` for REST API fallback responses (so the metadata JSON URL is not saved as the archive), reads `html_url` correctly, and applies bounded timeouts to `gh`/HTTP calls.
 - External-file readiness detection now ignores artifacts with `.aria2` control or `.part` companion files, preventing in-progress aria2c sparse files (already allocated at final length) from being verified prematurely; the manual "check files" action uses the same sidecar-aware rule.
+- The Monitor/Workbench inference banner ("NEURAL CORE") now keeps one fixed height in both idle and inferring states: both render the same fixed two-row skeleton (status row + pulse bar), long status text truncates instead of wrapping, and the standby state shows a same-height calm flatline, so the cards and tables below no longer shift when inference starts or stops.
 
 ## [0.1.0] - 2026-12-15
 
