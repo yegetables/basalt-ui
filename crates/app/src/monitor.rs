@@ -257,6 +257,14 @@ impl Default for MonitorState {
 }
 
 impl MonitorState {
+    pub(crate) fn with_visible_columns(columns: &[bool]) -> Self {
+        let mut state = Self::default();
+        if columns.len() == state.col_visible.len() && columns.iter().any(|visible| *visible) {
+            state.col_visible.copy_from_slice(columns);
+        }
+        state
+    }
+
     pub(crate) fn toggle_col_visible(&mut self, col: ReqCol) {
         let idx = col.idx();
         let currently_on = self.col_visible[idx];
@@ -2304,6 +2312,7 @@ fn render_col_context_menu(state: &MonitorState, cx: &mut Context<BasaltShell>) 
                 .hover(|s| s.bg(theme::wash()))
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.monitor.reset_all_columns();
+                    this.persist_monitor_columns();
                     this.monitor.col_menu_open = false;
                     this.monitor.col_menu_sub = ColMenuSub::None;
                     cx.notify();
@@ -2444,6 +2453,7 @@ fn render_col_context_menu(state: &MonitorState, cx: &mut Context<BasaltShell>) 
                         .hover(|s| s.bg(theme::wash()))
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.monitor.toggle_col_visible(col);
+                            this.persist_monitor_columns();
                             cx.notify();
                         }))
                         .child(theme::type_detail(div()).child(format!(
@@ -2470,6 +2480,7 @@ fn render_col_context_menu(state: &MonitorState, cx: &mut Context<BasaltShell>) 
                         .hover(|s| s.bg(theme::wash()))
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.monitor.col_visible = [true; 10];
+                            this.persist_monitor_columns();
                             cx.notify();
                         }))
                         .child(
@@ -3375,6 +3386,21 @@ mod tests {
                 "idle and active banners must share one height (compact={compact})"
             );
         }
+    }
+
+    #[test]
+    fn monitor_state_restores_persisted_visible_columns() {
+        let columns = [true, false, true, true, false, true, true, true, true, true];
+        let state = MonitorState::with_visible_columns(&columns);
+        assert_eq!(state.col_visible, columns);
+        assert_eq!(
+            MonitorState::with_visible_columns(&[false; 10]).col_visible,
+            [true; 10]
+        );
+        assert_eq!(
+            MonitorState::with_visible_columns(&[false, true]).col_visible,
+            [true; 10]
+        );
     }
 
     #[test]

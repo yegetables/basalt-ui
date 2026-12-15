@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - While the engine is Ready or Starting, unknown or mistyped `model` aliases now return 400 `model_not_found` with the available alias list instead of 409 `model_conflict`; known but non-running aliases still return 409 without hot-switching.
 - UI diagnostic logs are persisted to `data/logs/basalt-ui.log` in addition to stderr (8 MiB startup rotation to `basalt-ui.log.1`, fail-open fallback to stderr-only), so hub fallback/resume and startup recovery trails remain inspectable after GUI runs.
+- Monitor request-table column visibility selections are now persisted in `profile/settings.json` and restored after restart.
 - Manual "Check for updates" no longer starts a download automatically; only the scheduled daily automatic check installs automatically when the auto-download toggle is enabled.
 - Windows update ZIP extraction (self-update and Basalt engine updater) now passes `Expand-Archive` paths through environment variables instead of `$args`, fixing empty `LiteralPath` failures.
 - Basalt engine update checking/downloading now prefers `browser_download_url` for REST API fallback responses (so the metadata JSON URL is not saved as the archive), reads `html_url` correctly, and applies bounded timeouts to `gh`/HTTP calls.

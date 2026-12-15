@@ -367,6 +367,9 @@ pub struct Settings {
     /// Unix epoch milliseconds of the last self-update check attempt (manual or automatic).
     #[serde(default)]
     pub app_update_last_check_unix_ms: u64,
+    /// Visible request-table columns in the Monitor page (10 flags, default all visible).
+    #[serde(default = "default_monitor_visible_columns")]
+    pub monitor_visible_columns: Vec<bool>,
 }
 
 impl Default for Settings {
@@ -395,8 +398,22 @@ impl Default for Settings {
             app_auto_check_updates: true,
             app_auto_update: true,
             app_update_last_check_unix_ms: 0,
+            monitor_visible_columns: default_monitor_visible_columns(),
         }
     }
+}
+
+fn default_monitor_visible_columns() -> Vec<bool> {
+    vec![true; 10]
+}
+
+fn normalize_monitor_visible_columns(mut columns: Vec<bool>) -> Vec<bool> {
+    columns.resize(10, true);
+    columns.truncate(10);
+    if !columns.iter().any(|visible| *visible) {
+        return default_monitor_visible_columns();
+    }
+    columns
 }
 
 impl Settings {
@@ -499,6 +516,8 @@ impl Settings {
         };
         let mut settings: Self = serde_json::from_str(&raw)?;
         settings.scale_pct = settings.scale_pct.clamp(MIN_SCALE_PCT, MAX_SCALE_PCT);
+        settings.monitor_visible_columns =
+            normalize_monitor_visible_columns(settings.monitor_visible_columns);
         settings.validate()?;
         Ok(settings)
     }
@@ -592,6 +611,9 @@ mod tests {
             app_auto_check_updates: true,
             app_auto_update: false,
             app_update_last_check_unix_ms: 1234,
+            monitor_visible_columns: vec![
+                true, false, true, true, true, true, true, true, true, false,
+            ],
         };
         settings.save_to_path(&path).expect("save");
         let loaded = Settings::load_from_path(&path).expect("load");
@@ -620,6 +642,31 @@ mod tests {
         assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(loaded.language, Language::ZhCn);
         assert_eq!(loaded.scale_pct, 100);
+        assert_eq!(loaded.monitor_visible_columns, vec![true; 10]);
+    }
+
+    #[test]
+    fn monitor_column_visibility_normalizes_on_load() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("columns.json");
+        std::fs::write(
+            &path,
+            r#"{"gateway_port":15554,"monitor_visible_columns":[false,false]}"#,
+        )
+        .expect("write");
+        let loaded = Settings::load_from_path(&path).expect("load short list");
+        assert_eq!(
+            loaded.monitor_visible_columns,
+            vec![false, false, true, true, true, true, true, true, true, true]
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"gateway_port":15554,"monitor_visible_columns":[false,false,false,false,false,false,false,false,false,false]}"#,
+        )
+        .expect("write");
+        let loaded = Settings::load_from_path(&path).expect("load all hidden");
+        assert_eq!(loaded.monitor_visible_columns, vec![true; 10]);
     }
 
     #[test]

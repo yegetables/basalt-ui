@@ -495,6 +495,7 @@ impl BasaltShell {
 
         let initial_status = supervisor.status();
         let initial_log_count = supervisor.logs().len();
+        let initial_monitor_columns = settings.monitor_visible_columns.clone();
         let mut shell = Self {
             page: Page::Workbench,
             settings,
@@ -555,7 +556,7 @@ impl BasaltShell {
             pending_uv_exe,
             pending_log_export_notice,
             pending_monitor_export_notice: Arc::new(Mutex::new(None)),
-            monitor: MonitorState::default(),
+            monitor: MonitorState::with_visible_columns(&initial_monitor_columns),
             local_ipv4s: local_ipv4_addresses(),
             gateway_models: Vec::new(),
             pending_gateway_models: Arc::new(Mutex::new(None)),
@@ -2847,6 +2848,12 @@ impl BasaltShell {
         rust_i18n::set_locale(language.as_locale());
         self.persist_settings();
         cx.notify();
+    }
+
+    /// Mirrors the Monitor request-table column selection into persisted settings.
+    pub(crate) fn persist_monitor_columns(&mut self) {
+        self.settings.monitor_visible_columns = self.monitor.col_visible.to_vec();
+        self.persist_settings();
     }
 
     fn persist_settings(&self) {
