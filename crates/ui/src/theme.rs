@@ -155,6 +155,7 @@ scaled!(sidebar_w, 232.);
 scaled!(sidebar_w_collapsed, 48.);
 scaled!(window_default_w, 1080.);
 scaled!(window_default_h, 720.);
+scaled!(inspector_w, 360.);
 scaled!(status_dot, 8.);
 scaled!(metric_dot, 6.);
 scaled!(metric_tile_h, 118.);

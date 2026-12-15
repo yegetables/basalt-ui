@@ -68,6 +68,7 @@ mod config_editor;
 mod config_studio;
 mod hub;
 mod lifecycle;
+mod models_workspace;
 mod monitor;
 mod taskbar_progress;
 use api_models::ConfigAliasChange;
@@ -87,6 +88,11 @@ use gpui::{
 };
 use hub::HubPane;
 use lifecycle::ApiRuntime;
+use models_workspace::{
+    ConfigFactsCache, DEFAULT_ESTIMATE_CONTEXT, ModelsFilter, ModelsSort, WorkspaceRow,
+    derive_quantization, filter_and_sort, filter_counts, fmt_gib, fmt_mib_gib,
+    format_context_label, format_label, read_config_facts,
+};
 use monitor::MonitorState;
 use parking_lot::Mutex;
 use taskbar_progress::TaskbarProgressSync;
@@ -176,6 +182,15 @@ enum ApiAliasEditTarget {
     Workbench { hash: String },
     /// A model row in the Settings API models panel.
     Model { hash: String },
+}
+
+/// Inline row action for a Models workspace list row.
+#[derive(Clone, Copy, Debug)]
+enum WorkspaceAction {
+    /// Select the model and start the engine.
+    Start,
+    /// Stop the running engine.
+    Stop,
 }
 
 #[derive(Clone, Default)]
@@ -294,6 +309,14 @@ pub struct BasaltShell {
     model_cascader_hovered_group: Option<String>,
     chat_pane: Entity<ChatPane>,
     models_sub_tab: ModelsSubTab,
+    models_search_input: Entity<TextInput>,
+    models_search_query: String,
+    models_filter: ModelsFilter,
+    models_sort: ModelsSort,
+    models_workspace_selected: Option<PathBuf>,
+    models_cmd_open: bool,
+    models_source_open: bool,
+    config_facts_cache: Mutex<ConfigFactsCache>,
     hub_pane: Entity<HubPane>,
     completed_downloads: Arc<Mutex<Vec<PathBuf>>>,
     hub_target_dir: Arc<Mutex<PathBuf>>,
@@ -460,6 +483,14 @@ impl BasaltShell {
                 cx,
             )
         });
+        let models_search_input = cx.new(|cx| {
+            TextInput::new(
+                "input-models-search",
+                String::new(),
+                rust_i18n::t!("models.search_placeholder").into_owned(),
+                cx,
+            )
+        });
         let pending_config_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
 
         let telemetry = Arc::new(Mutex::new(LiveTelemetry::default()));
@@ -514,6 +545,7 @@ impl BasaltShell {
         let initial_status = supervisor.status();
         let initial_log_count = supervisor.logs().len();
         let initial_monitor_columns = settings.monitor_visible_columns.clone();
+        let models_source_open_default = settings.library_models.is_empty();
         let mut shell = Self {
             page: Page::Workbench,
             settings,
@@ -616,6 +648,14 @@ impl BasaltShell {
             model_cascader_hovered_group: None,
             chat_pane,
             models_sub_tab: ModelsSubTab::default(),
+            models_search_input,
+            models_search_query: String::new(),
+            models_filter: ModelsFilter::default(),
+            models_sort: ModelsSort::default(),
+            models_workspace_selected: None,
+            models_cmd_open: false,
+            models_source_open: models_source_open_default,
+            config_facts_cache: Mutex::new(BTreeMap::new()),
             hub_pane,
             completed_downloads,
             hub_target_dir,
@@ -1192,6 +1232,26 @@ impl BasaltShell {
                             shell.sync_config_studio_context(cx);
                             shell.config_studio.update(cx, ConfigStudio::tick);
                         }
+                        // Mirror the workspace search box into shell state so the list
+                        // re-filters live without per-keystroke shell updates.
+                        let search_query = shell.models_search_input.read(cx).text().to_owned();
+                        if search_query != shell.models_search_query {
+                            shell.models_search_query = search_query;
+                            dirty = true;
+                        }
+                        if shell
+                            .models_workspace_selected
+                            .as_deref()
+                            .is_some_and(|path| {
+                                !shell.settings.library_models.iter().any(|entry| {
+                                    entry.eq_ignore_ascii_case(&path.to_string_lossy())
+                                })
+                            })
+                        {
+                            shell.models_workspace_selected = None;
+                            dirty = true;
+                        }
+
                         if dirty {
                             cx.notify();
                         }
@@ -2347,8 +2407,7 @@ impl BasaltShell {
     }
 
     /// Opens the Config Studio, optionally scoping it to `model_path` and starting the
-    /// new-config modal. Reserved for future entry points from the Models page.
-    #[allow(dead_code)]
+    /// new-config modal. Used by the Models workspace inspector to jump into config editing.
     pub(crate) fn open_config_studio(
         &mut self,
         model_path: Option<PathBuf>,
@@ -2899,6 +2958,16 @@ impl BasaltShell {
         self.settings
             .library_models
             .retain(|entry| !entry.eq_ignore_ascii_case(target));
+        self.settings
+            .pinned_models
+            .retain(|entry| !entry.eq_ignore_ascii_case(target));
+        if self
+            .models_workspace_selected
+            .as_deref()
+            .is_some_and(|path| path.to_string_lossy().eq_ignore_ascii_case(target))
+        {
+            self.models_workspace_selected = None;
+        }
         self.persist_settings();
         self.api_runtime
             .remove_library_model(std::path::Path::new(target));
@@ -4514,12 +4583,8 @@ impl BasaltShell {
         div().into_any_element()
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "composed GPUI models inventory layout"
-    )]
-    fn render_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let scanned_models = self.telemetry.lock().models.clone();
+    fn render_models(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_width = f32::from(window.bounds().size.width);
 
         let sub_tab_segment = segmented_track().children(
             [
@@ -4538,281 +4603,1508 @@ impl BasaltShell {
             }),
         );
 
+        let help_button = Button::new(
+            "btn-settings-api-help",
+            rust_i18n::t!("api_models.help_button").into_owned(),
+        )
+        .variant(if self.api_help_open {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Standard
+        })
+        .size(ButtonSize::Small)
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.toggle_api_help(cx);
+        }));
+
         let header_row = div()
             .flex()
+            .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .w_full()
             .min_w_0()
             .gap(theme::s_8())
-            .child(theme::type_page_title(div()).child(rust_i18n::t!("models.title").into_owned()))
-            .child(div().flex_shrink_0().child(sub_tab_segment));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        theme::type_page_title(div())
+                            .child(rust_i18n::t!("models.title").into_owned()),
+                    )
+                    .child(
+                        theme::type_caption(div())
+                            .child(rust_i18n::t!("models.page_subtitle").into_owned()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .child(div().flex_shrink_0().child(sub_tab_segment))
+                    .child(div().flex_shrink_0().child(help_button)),
+            );
 
-        let mut root = div().flex().flex_col().gap(theme::s_20()).child(header_row);
+        let mut root = div().flex().flex_col().gap(theme::s_16()).child(header_row);
 
         if self.models_sub_tab == ModelsSubTab::Hub {
             return root.child(self.hub_pane.clone());
         }
 
-        let dir_card = Card::new().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme::s_6())
-                .child(
-                    theme::type_detail(div()).child(rust_i18n::t!("models.dir_label").into_owned()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap(theme::s_8())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.models_dir_input.clone()),
-                        )
-                        .child(
-                            div().flex_shrink_0().child(
-                                Button::new(
-                                    "btn-models-pick-folder",
-                                    rust_i18n::t!("models.pick_folder").into_owned(),
-                                )
-                                .variant(ButtonVariant::Standard)
-                                .size(ButtonSize::Small)
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.pick_models_folder(cx);
-                                    },
-                                )),
-                            ),
-                        )
-                        .child(
-                            div().flex_shrink_0().child(
-                                Button::new(
-                                    "btn-models-import",
-                                    rust_i18n::t!("models.import_action").into_owned(),
-                                )
-                                .variant(ButtonVariant::Standard)
-                                .size(ButtonSize::Small)
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.pick_import_model(cx);
-                                    },
-                                )),
-                            ),
-                        )
-                        .child(
-                            div().flex_shrink_0().child(
-                                Button::new(
-                                    "btn-models-rescan",
-                                    rust_i18n::t!("models.scan_action").into_owned(),
-                                )
-                                .variant(ButtonVariant::Primary)
-                                .size(ButtonSize::Small)
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.rescan_models(cx);
-                                    },
-                                )),
-                            ),
-                        ),
-                ),
-        );
+        // --- Stats strip + workspace (list | inspector) -----------------------------------
+        let rows = self.workspace_rows();
+        root = root.child(self.render_workspace_stats(&rows));
 
-        root = root.child(dir_card);
-
-        // --- Scan results card -------------------------------------------------------------
-        if scanned_models.is_empty() {
+        let inspector = self.render_workspace_inspector(&rows, cx);
+        if window_width <= 1080.0 {
+            // Narrow windows stack the inspector below the list; rows only switch to the
+            // two-line layout at <=720.
+            root = root
+                .child(self.render_workspace_list(&rows, window_width <= 720.0, cx))
+                .child(inspector);
+        } else {
             root = root.child(
-                Card::new()
-                    .heading(rust_i18n::t!("models.empty_title").into_owned())
-                    .child(
-                        theme::type_dense(div())
-                            .child(rust_i18n::t!("models.empty_desc").into_owned()),
-                    ),
-            );
-        } else {
-            let scan_header = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .min_w_0()
-                .gap(theme::s_8())
-                .child(
-                    theme::type_card_heading(div())
-                        .child(rust_i18n::t!("models.scan_results_title").into_owned()),
-                )
-                .child(
-                    div().flex_shrink_0().child(
-                        Button::new(
-                            "btn-models-add-all",
-                            rust_i18n::t!("models.add_all_action").into_owned(),
-                        )
-                        .variant(ButtonVariant::Primary)
-                        .size(ButtonSize::Small)
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.add_all_scanned_models(cx);
-                            },
-                        )),
-                    ),
-                );
-
-            let mut scan_card = Card::new().child(scan_header);
-            for (idx, model) in scanned_models.iter().enumerate() {
-                let model_path = model.path.clone();
-                let added = self.is_in_library(&model.path);
-                let size_gib = model.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                let meta = format!("{size_gib:.2} GiB  —  {}", model.path.display());
-
-                let left = div()
+                div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
+                    .flex_row()
+                    .items_start()
+                    .w_full()
                     .min_w_0()
-                    .overflow_hidden()
-                    .gap(theme::s_2())
-                    .child(theme::type_dense(div()).child(model.name.clone()))
-                    .child(theme::type_caption(div()).child(meta));
-
-                let right = div().flex_shrink_0().child(
-                    Button::new(
-                        format!("btn-add-model-{idx}"),
-                        if added {
-                            rust_i18n::t!("models.added_badge").into_owned()
-                        } else {
-                            rust_i18n::t!("models.add_action").into_owned()
-                        },
-                    )
-                    .variant(if added {
-                        ButtonVariant::Standard
-                    } else {
-                        ButtonVariant::Primary
-                    })
-                    .size(ButtonSize::Small)
-                    .disabled(added)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.add_model_to_library(model_path.clone(), cx);
-                    })),
-                );
-
-                scan_card = scan_card.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(theme::s_8())
-                        .w_full()
-                        .min_w_0()
-                        .child(left)
-                        .child(right),
-                );
-            }
-            root = root.child(scan_card);
-        }
-
-        // --- Persistent "Added Model Library" card -----------------------------------------
-        let library = self.library_model_entries();
-        let mut library_card = Card::new()
-            .heading(rust_i18n::t!("models.library_title").into_owned())
-            .description(rust_i18n::t!("models.library_desc").into_owned());
-        if library.is_empty() {
-            library_card = library_card.child(
-                theme::type_dense(div()).child(rust_i18n::t!("models.library_empty").into_owned()),
-            );
-        } else {
-            let groups = group_models_by_dir(&library);
-            for (g_idx, (dir_key, group_models)) in groups.iter().enumerate() {
-                let mut group_col = div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::s_6())
-                    .p(theme::s_8())
-                    .bg(theme::wash())
-                    .rounded(theme::r_8())
-                    .border(theme::border_1())
-                    .border_color(theme::line())
+                    .gap(theme::s_12())
                     .child(
-                        theme::type_detail(div())
-                            .font_weight(theme::FW_STRONG)
-                            .child(format!(
-                                "📁 {}  ({})",
-                                format_short_dir(std::path::Path::new(dir_key), 48),
-                                group_models.len()
-                            )),
-                    );
-
-                for (m_idx, model) in group_models.iter().enumerate() {
-                    let path_str = model.path.to_string_lossy().into_owned();
-                    let size_gib = model.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                    let meta = format!("{size_gib:.2} GiB  —  {}", model.path.display());
-
-                    let left = div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .gap(theme::s_2())
-                        .child(theme::type_dense(div()).child(model.name.clone()))
-                        .child(theme::type_caption(div()).child(meta));
-
-                    let right = div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(theme::s_6())
-                        .child(
-                            Button::new(
-                                format!("btn-rm-lib-{g_idx}-{m_idx}"),
-                                rust_i18n::t!("models.remove_action").into_owned(),
-                            )
-                            .variant(ButtonVariant::Danger)
-                            .size(ButtonSize::Small)
-                            .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
-                                    this.remove_model_from_library(&path_str, cx);
-                                },
-                            )),
-                        );
-
-                    group_col = group_col.child(
+                        self.render_workspace_list(&rows, false, cx)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(theme::s_8())
-                            .w_full()
-                            .min_w_0()
-                            .child(left)
-                            .child(right),
-                    );
-                }
-
-                library_card = library_card.child(group_col);
-            }
+                            .flex_shrink_0()
+                            .w(theme::inspector_w())
+                            .child(inspector),
+                    ),
+            );
         }
 
-        root = root.child(library_card);
+        // --- Model sources & scan (collapsible) -------------------------------------------
+        root = root.child(self.render_models_source_card(cx));
 
-        // --- API models card (library-scoped) + optional help card --------------------------
-        root = root.child(self.render_api_models_card(cx));
         if self.api_help_open {
             root = root.child(self.render_api_help_card(cx).into_any_element());
         }
         root
     }
 
+    /// Joins the persisted model library with API index rows, per-model presets, config-file
+    /// facts, pins, and hardware facts into display rows for the workspace list.
+    fn workspace_rows(&self) -> Vec<WorkspaceRow> {
+        let library = self.library_model_entries();
+        let api_rows = self.api_runtime.ui_rows();
+        let hardware = self.telemetry.lock().hardware.clone();
+        let free_vram_mib: u64 = hardware.gpus.iter().map(|gpu| gpu.free_vram_mib).sum();
+        let total_vram_mib: u64 = hardware.gpus.iter().map(|gpu| gpu.total_vram_mib).sum();
+        let pinned = &self.settings.pinned_models;
+
+        let mut cache = self.config_facts_cache.lock();
+        let mut rows = Vec::with_capacity(library.len());
+        for model in library {
+            let api = api_rows.iter().find(|row| {
+                row.path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&model.path.to_string_lossy())
+            });
+            let default_preset = self
+                .presets
+                .default_preset_name(&model.path)
+                .map(str::to_owned);
+            let preset_names = self
+                .presets
+                .presets_for_model(&model.path)
+                .iter()
+                .map(|preset| preset.name.clone())
+                .collect();
+            let bound_config = default_preset
+                .as_deref()
+                .and_then(|name| self.presets.find_preset(&model.path, name))
+                .and_then(|preset| preset.config_path.as_deref())
+                .map(PathBuf::from);
+            let facts = bound_config
+                .as_deref()
+                .and_then(|path| read_config_facts(path, &mut cache));
+            let context_len = facts
+                .as_ref()
+                .and_then(|facts| facts.max_context)
+                .unwrap_or(DEFAULT_ESTIMATE_CONTEXT);
+            let estimate = basalt_hub::vram::estimate_fit(
+                model.size_bytes,
+                context_len,
+                free_vram_mib,
+                hardware.available_ram_mib,
+            );
+            rows.push(WorkspaceRow {
+                path: model.path.clone(),
+                name: model.name.clone(),
+                size_bytes: model.size_bytes,
+                format: format_label(&model.path),
+                quant: derive_quantization(&model.name),
+                alias: api
+                    .map(|row| row.alias.clone())
+                    .filter(|alias| !alias.trim().is_empty()),
+                hash: api.map(|row| row.hash.clone()),
+                is_running: api.is_some_and(|row| row.is_running),
+                is_loading: api.is_some_and(|row| row.is_loading),
+                is_auto_default: api.is_some_and(|row| row.is_auto_default),
+                last_success_unix_ms: api.map_or(0, |row| row.last_success_unix_ms),
+                pinned: pinned
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(&model.path.to_string_lossy())),
+                facts,
+                bound_config,
+                preset_names,
+                default_preset,
+                est_total_mib: estimate.total_mib,
+                total_vram_mib,
+            });
+        }
+        rows
+    }
+
+    /// Renders the four-stat summary strip above the workspace list.
+    fn render_workspace_stats(&self, rows: &[WorkspaceRow]) -> impl IntoElement {
+        let counts = filter_counts(rows);
+        let vram_text = {
+            let (gpus_empty, free_vram_mib) = {
+                let hardware = self.telemetry.lock();
+                (
+                    hardware.hardware.gpus.is_empty(),
+                    hardware
+                        .hardware
+                        .gpus
+                        .iter()
+                        .map(|gpu| gpu.free_vram_mib)
+                        .sum::<u64>(),
+                )
+            };
+            if gpus_empty {
+                "\u{2014}".to_owned()
+            } else {
+                format!("{} GiB", fmt_mib_gib(free_vram_mib))
+            }
+        };
+        let default_count = rows.iter().filter(|row| row.is_auto_default).count();
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .w_full()
+            .min_w_0()
+            .gap(theme::s_8())
+            .child(workspace_stat_card(
+                &rust_i18n::t!("models.stats_total"),
+                counts[0].to_string(),
+            ))
+            .child(workspace_stat_card(
+                &rust_i18n::t!("models.stats_running"),
+                counts[1].to_string(),
+            ))
+            .child(workspace_stat_card(
+                &rust_i18n::t!("models.stats_default"),
+                default_count.to_string(),
+            ))
+            .child(workspace_stat_card(
+                &rust_i18n::t!("models.stats_vram"),
+                vram_text,
+            ))
+    }
+    /// Renders the search / filter / sort toolbar plus the model row list. When `stacked` is
+    /// true (windows <=720 wide) each row uses the two-line layout with actions below the meta.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "composes the workspace toolbar, filter chips, and per-row start/pin controls"
+    )]
+    fn render_workspace_list(
+        &self,
+        rows: &[WorkspaceRow],
+        stacked: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let query = self.models_search_query.clone();
+        let visible = filter_and_sort(rows, &query, self.models_filter, self.models_sort);
+        let counts = filter_counts(rows);
+
+        let filter_chip =
+            |label: String, count: usize, filter: ModelsFilter, active: bool, id: &'static str| {
+                let selected = active;
+                Button::new(id, format!("{label} ({count})"))
+                    .variant(if selected {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Standard
+                    })
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.models_filter = filter;
+                        cx.notify();
+                    }))
+            };
+        let filter_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::s_6())
+            .child(filter_chip(
+                rust_i18n::t!("models.filter_all").into_owned(),
+                counts[0],
+                ModelsFilter::All,
+                self.models_filter == ModelsFilter::All,
+                "btn-ws-filter-all",
+            ))
+            .child(filter_chip(
+                rust_i18n::t!("models.filter_running").into_owned(),
+                counts[1],
+                ModelsFilter::Running,
+                self.models_filter == ModelsFilter::Running,
+                "btn-ws-filter-running",
+            ))
+            .child(filter_chip(
+                rust_i18n::t!("models.filter_vision").into_owned(),
+                counts[2],
+                ModelsFilter::Vision,
+                self.models_filter == ModelsFilter::Vision,
+                "btn-ws-filter-vision",
+            ))
+            .child(filter_chip(
+                rust_i18n::t!("models.filter_mtp").into_owned(),
+                counts[3],
+                ModelsFilter::Mtp,
+                self.models_filter == ModelsFilter::Mtp,
+                "btn-ws-filter-mtp",
+            ))
+            .child(filter_chip(
+                rust_i18n::t!("models.filter_pinned").into_owned(),
+                counts[4],
+                ModelsFilter::Pinned,
+                self.models_filter == ModelsFilter::Pinned,
+                "btn-ws-filter-pinned",
+            ));
+
+        let sort_segment = segmented_track().children(
+            [
+                (ModelsSort::Name, "models.sort_name", "seg-ws-sort-name"),
+                (ModelsSort::Fit, "models.sort_fit", "seg-ws-sort-fit"),
+                (ModelsSort::Size, "models.sort_size", "seg-ws-sort-size"),
+            ]
+            .into_iter()
+            .map(|(sort, label_key, id)| {
+                let selected = self.models_sort == sort;
+                SegmentOption::new(id, rust_i18n::t!(label_key).into_owned(), selected).on_click(
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.models_sort = sort;
+                        cx.notify();
+                    }),
+                )
+            }),
+        );
+
+        let toolbar = div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_6())
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme::s_6())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(theme::inspector_w() * 0.5)
+                            .child(self.models_search_input.clone()),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(theme::s_4())
+                                .child(
+                                    theme::type_caption(div())
+                                        .child(rust_i18n::t!("models.sort_label").into_owned()),
+                                )
+                                .child(sort_segment),
+                        ),
+                    ),
+            )
+            .child(filter_row);
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_8())
+            .w_full()
+            .min_w_0()
+            .child(toolbar);
+
+        if rows.is_empty() {
+            list = list.child(
+                Card::new().child(
+                    theme::type_dense(div())
+                        .whitespace_normal()
+                        .child(rust_i18n::t!("models.library_empty").into_owned()),
+                ),
+            );
+            return list;
+        }
+
+        if visible.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .w_full()
+                    .min_w_0()
+                    .p(theme::s_12())
+                    .child(
+                        theme::type_dense(div())
+                            .whitespace_normal()
+                            .child(rust_i18n::t!("models.empty_filtered").into_owned()),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new(
+                                "btn-ws-clear-filters",
+                                rust_i18n::t!("models.clear_filters").into_owned(),
+                            )
+                            .variant(ButtonVariant::Standard)
+                            .size(ButtonSize::Small)
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.models_filter = ModelsFilter::All;
+                                    this.models_search_query.clear();
+                                    this.models_search_input.update(cx, |input, cx| {
+                                        input.set_text(String::new(), cx);
+                                    });
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                    ),
+            );
+            return list;
+        }
+
+        for idx in visible {
+            list = list.child(self.render_workspace_row(&rows[idx], stacked, cx));
+        }
+
+        list.child(
+            theme::type_caption(div())
+                .whitespace_normal()
+                .child(rust_i18n::t!("models.list_hint").into_owned()),
+        )
+    }
+
+    /// Renders one model row: selection target plus inline start/stop and pin buttons.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "composes badges, meta line, and guarded action buttons for one model row"
+    )]
+    fn render_workspace_row(
+        &self,
+        row: &WorkspaceRow,
+        stacked: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let path_str = row.path.to_string_lossy().into_owned();
+        let selected = self
+            .models_workspace_selected
+            .as_deref()
+            .is_some_and(|selected| {
+                selected
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&row.path.to_string_lossy())
+            });
+
+        let mut badges: Vec<String> = Vec::new();
+        if row.is_running {
+            badges.push(rust_i18n::t!("api_models.badge_running").into_owned());
+        }
+        if row.is_loading {
+            badges.push(rust_i18n::t!("api_models.badge_loading").into_owned());
+        }
+        if row.is_auto_default {
+            badges.push(rust_i18n::t!("api_models.badge_default").into_owned());
+        }
+        if row.pinned {
+            badges.push(rust_i18n::t!("models.pinned_badge").into_owned());
+        }
+        let mut meta_parts = vec![
+            fmt_gib(row.size_bytes),
+            row.format.to_owned(),
+            row.quant.clone().unwrap_or_else(|| "\u{2014}".to_owned()),
+        ];
+        if let Some(alias) = &row.alias {
+            meta_parts.push(format!(
+                "{}: {alias}",
+                rust_i18n::t!("api_models.alias_label")
+            ));
+        }
+
+        let mut left = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(theme::s_2())
+            .child(theme::type_dense(div()).child(row.name.clone()))
+            .child(
+                theme::type_caption(div())
+                    .whitespace_normal()
+                    .child(meta_parts.join("  ·  ")),
+            );
+        if !badges.is_empty() {
+            left = left.child(theme::type_caption(div()).child(badges.join("  ·  ")));
+        }
+
+        // Engine-busy policy: this row's model can only be started when no other model
+        // occupies the engine; starting always goes through select_model_path + start_engine.
+        let engine_busy = !matches!(
+            self.last_status,
+            EngineStatus::Idle | EngineStatus::Failed { .. }
+        );
+        let (action_label, action_enabled, action) = if row.is_running || row.is_loading {
+            (
+                rust_i18n::t!("models.row_stop").into_owned(),
+                true,
+                WorkspaceAction::Stop,
+            )
+        } else if engine_busy {
+            (
+                rust_i18n::t!("models.row_start").into_owned(),
+                false,
+                WorkspaceAction::Start,
+            )
+        } else {
+            (
+                rust_i18n::t!("models.row_start").into_owned(),
+                true,
+                WorkspaceAction::Start,
+            )
+        };
+        let busy_hint =
+            (!action_enabled).then(|| rust_i18n::t!("models.engine_busy_hint").into_owned());
+
+        let action_path = path_str.clone();
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::s_6())
+            .child(
+                Button::new(format!("btn-ws-row-action-{path_str}"), action_label)
+                    .variant(ButtonVariant::Primary)
+                    .size(ButtonSize::Small)
+                    .disabled(!action_enabled)
+                    .on_click(cx.listener(move |this, _event, _window, cx| match action {
+                        WorkspaceAction::Start => {
+                            this.workspace_start_model(action_path.as_str(), cx);
+                        }
+                        WorkspaceAction::Stop => this.stop_engine(cx),
+                    })),
+            );
+        if let Some(hint) = busy_hint {
+            actions = actions.child(theme::type_caption(div()).whitespace_normal().child(hint));
+        }
+        let pin_label = if row.pinned {
+            rust_i18n::t!("models.unpin_action").into_owned()
+        } else {
+            rust_i18n::t!("models.pin_action").into_owned()
+        };
+        let pin_path = path_str.clone();
+        actions = actions.child(
+            Button::new(format!("btn-ws-row-pin-{path_str}"), pin_label)
+                .variant(ButtonVariant::Standard)
+                .size(ButtonSize::Small)
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.toggle_pin_model(pin_path.as_str(), cx);
+                })),
+        );
+        // Row action buttons must not trigger the row-selection click below.
+        let actions = div()
+            .flex_shrink_0()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(actions);
+
+        // .id() lifts the row into Stateful<Div>, which is what carries the chainable
+        // on_click interactivity in this GPUI snapshot.
+        let mut row_el = div()
+            .id(format!("ws-model-row-{path_str}"))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(theme::s_8())
+            .w_full()
+            .min_w_0()
+            .p(theme::s_8())
+            .bg(if selected {
+                theme::wash()
+            } else {
+                theme::card()
+            })
+            .border(theme::border_1())
+            .border_color(if selected {
+                theme::signal()
+            } else {
+                theme::line()
+            })
+            .rounded(theme::r_8())
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.models_workspace_selected = Some(PathBuf::from(path_str.clone()));
+                // A stale inline alias edit belongs to the previous selection.
+                this.api_alias_edit = None;
+                this.api_notice = None;
+                cx.notify();
+            }))
+            .child(left)
+            .child(actions);
+
+        if stacked {
+            // <=720px: stack the meta block above the action buttons.
+            row_el = row_el.flex().flex_col().items_start();
+        }
+        row_el
+    }
+
+    /// Renders the collapsible model-sources card: directory input, folder picker, import,
+    /// rescan, and the pending scan results with per-item add buttons.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "composes the collapsible source card, scan results, and add-all control"
+    )]
+    fn render_models_source_card(&self, cx: &mut Context<Self>) -> Card {
+        let scanned_models = self.telemetry.lock().models.clone();
+        let pending = scanned_models
+            .iter()
+            .filter(|model| !self.is_in_library(&model.path))
+            .count();
+        let summary = rust_i18n::t!("models.source_summary")
+            .replace("{library}", &self.settings.library_models.len().to_string())
+            .replace("{pending}", &pending.to_string());
+
+        let toggle_label = if self.models_source_open {
+            rust_i18n::t!("models.source_collapse").into_owned()
+        } else {
+            rust_i18n::t!("models.source_expand").into_owned()
+        };
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(theme::s_8())
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        theme::type_card_heading(div())
+                            .child(rust_i18n::t!("models.source_title").into_owned()),
+                    )
+                    .child(
+                        theme::type_caption(div())
+                            .whitespace_normal()
+                            .child(summary),
+                    ),
+            )
+            .child(
+                div().flex_shrink_0().child(
+                    Button::new("btn-ws-source-toggle", toggle_label)
+                        .variant(ButtonVariant::Standard)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.models_source_open = !this.models_source_open;
+                            cx.notify();
+                        })),
+                ),
+            );
+
+        let mut card = Card::new().child(header);
+        if !self.models_source_open {
+            return card;
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(theme::s_8())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(theme::inspector_w())
+                        .child(self.models_dir_input.clone()),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new(
+                            "btn-models-pick-folder",
+                            rust_i18n::t!("models.pick_folder").into_owned(),
+                        )
+                        .variant(ButtonVariant::Standard)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.pick_models_folder(cx);
+                            },
+                        )),
+                    ),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new(
+                            "btn-models-import",
+                            rust_i18n::t!("models.import_action").into_owned(),
+                        )
+                        .variant(ButtonVariant::Standard)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.pick_import_model(cx);
+                            },
+                        )),
+                    ),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new(
+                            "btn-models-rescan",
+                            rust_i18n::t!("models.scan_action").into_owned(),
+                        )
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.rescan_models(cx);
+                            },
+                        )),
+                    ),
+                ),
+        );
+
+        if scanned_models.is_empty() {
+            return card.child(
+                theme::type_dense(div())
+                    .whitespace_normal()
+                    .child(rust_i18n::t!("models.empty_desc").into_owned()),
+            );
+        }
+
+        let scan_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(theme::s_8())
+            .w_full()
+            .min_w_0()
+            .child(
+                theme::type_card_heading(div())
+                    .child(rust_i18n::t!("models.scan_results_title").into_owned()),
+            )
+            .child(
+                div().flex_shrink_0().child(
+                    Button::new(
+                        "btn-models-add-all",
+                        rust_i18n::t!("models.add_all_action").into_owned(),
+                    )
+                    .variant(ButtonVariant::Primary)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.add_all_scanned_models(cx);
+                    })),
+                ),
+            );
+        card = card.child(scan_header);
+
+        for (idx, model) in scanned_models.iter().enumerate() {
+            let model_path = model.path.clone();
+            let added = self.is_in_library(&model.path);
+            let size_gib = model.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let meta = format!("{size_gib:.2} GiB  \u{2014}  {}", model.path.display());
+
+            let left = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(theme::s_2())
+                .child(theme::type_dense(div()).child(model.name.clone()))
+                .child(theme::type_caption(div()).whitespace_normal().child(meta));
+
+            let right = div().flex_shrink_0().child(
+                Button::new(
+                    format!("btn-add-model-{idx}"),
+                    if added {
+                        rust_i18n::t!("models.added_badge").into_owned()
+                    } else {
+                        rust_i18n::t!("models.add_action").into_owned()
+                    },
+                )
+                .variant(if added {
+                    ButtonVariant::Standard
+                } else {
+                    ButtonVariant::Primary
+                })
+                .size(ButtonSize::Small)
+                .disabled(added)
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.add_model_to_library(model_path.clone(), cx);
+                })),
+            );
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s_8())
+                    .w_full()
+                    .min_w_0()
+                    .child(left)
+                    .child(right),
+            );
+        }
+        card
+    }
+    /// Renders the right-hand inspector for the selected workspace row: runtime & VRAM
+    /// facts, API access controls, and launch configuration entry points.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "composes the runtime, API, and launch-config sections of the inspector"
+    )]
+    fn render_workspace_inspector(
+        &self,
+        rows: &[WorkspaceRow],
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(selected) = self.models_workspace_selected.as_deref() else {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(theme::s_8())
+                .w_full()
+                .min_w_0()
+                .p(theme::s_12())
+                .bg(theme::card())
+                .border(theme::border_1())
+                .border_color(theme::line())
+                .rounded(theme::r_8())
+                .child(
+                    theme::type_dense(div())
+                        .whitespace_normal()
+                        .child(rust_i18n::t!("models.inspector_empty").into_owned()),
+                );
+        };
+        let Some(row) = rows.iter().find(|row| {
+            row.path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&selected.to_string_lossy())
+        }) else {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(theme::s_8())
+                .w_full()
+                .min_w_0()
+                .p(theme::s_12())
+                .bg(theme::card())
+                .border(theme::border_1())
+                .border_color(theme::line())
+                .rounded(theme::r_8())
+                .child(
+                    theme::type_dense(div())
+                        .whitespace_normal()
+                        .child(rust_i18n::t!("models.inspector_empty").into_owned()),
+                );
+        };
+
+        let path_for_copy = row.path.clone();
+        let path_for_remove = row.path.clone();
+
+        // --- Header: name, path, copy, remove ------------------------------------------------
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_4())
+            .w_full()
+            .min_w_0()
+            .child(theme::type_card_heading(div()).child(row.name.clone()))
+            .child(
+                theme::type_mono(div())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(row.path.display().to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme::s_6())
+                    .child(
+                        Button::new(
+                            "btn-ws-copy-path",
+                            rust_i18n::t!("models.copy_path").into_owned(),
+                        )
+                        .variant(ButtonVariant::Standard)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.copy_model_path(&path_for_copy, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::new(
+                            "btn-ws-remove-model",
+                            rust_i18n::t!("models.remove_from_library").into_owned(),
+                        )
+                        .variant(ButtonVariant::Danger)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.remove_model_from_library(
+                                    &path_for_remove.to_string_lossy(),
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            );
+
+        // --- Runtime & VRAM section ----------------------------------------------------------
+        let hardware = self.telemetry.lock();
+        let free_vram_mib: u64 = hardware
+            .hardware
+            .gpus
+            .iter()
+            .map(|gpu| gpu.free_vram_mib)
+            .sum();
+        let est_vram_text = if row.total_vram_mib == 0 {
+            format!("{} GiB", fmt_mib_gib(row.est_total_mib))
+        } else {
+            format!(
+                "{} / {} GiB",
+                fmt_mib_gib(row.est_total_mib),
+                fmt_mib_gib(row.total_vram_mib)
+            )
+        };
+        let available_vram_text = if hardware.hardware.gpus.is_empty() {
+            "\u{2014}".to_owned()
+        } else {
+            format!("{} GiB", fmt_mib_gib(free_vram_mib))
+        };
+        let decode_text = {
+            let alias = row.alias.as_deref();
+            self.gateway.as_ref().and_then(|gateway| {
+                gateway.recent_requests(64).into_iter().find_map(|record| {
+                    (record.path.contains("/chat/completions")
+                        && record.tokens_per_sec > 0.0
+                        && alias.is_some_and(|alias| {
+                            record
+                                .model
+                                .as_deref()
+                                .is_some_and(|model| model.eq_ignore_ascii_case(alias))
+                        }))
+                    .then(|| format!("{:.1} tok/s", record.tokens_per_sec))
+                })
+            })
+        };
+        let decode_text = decode_text.unwrap_or_else(|| "\u{2014}".to_owned());
+        drop(hardware);
+
+        let vision_label = match &row.facts {
+            Some(facts) if facts.vision_enabled => {
+                rust_i18n::t!("models.cap_vision_on").into_owned()
+            }
+            Some(_) => rust_i18n::t!("models.cap_vision_off").into_owned(),
+            None => rust_i18n::t!("models.cap_unknown_vision").into_owned(),
+        };
+        let mtp_label = match &row.facts {
+            Some(facts) if facts.drafter_enabled => rust_i18n::t!("models.cap_mtp_on").into_owned(),
+            Some(_) => rust_i18n::t!("models.cap_mtp_off").into_owned(),
+            None => rust_i18n::t!("models.cap_unknown_mtp").into_owned(),
+        };
+        let quant_text = row.quant.as_deref().map_or_else(
+            || rust_i18n::t!("models.quant_unknown").into_owned(),
+            str::to_owned,
+        );
+        let context_text = row
+            .facts
+            .as_ref()
+            .and_then(|facts| facts.max_context)
+            .map_or_else(|| "\u{2014}".to_owned(), format_context_label);
+
+        let runtime_section = div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_4())
+            .w_full()
+            .min_w_0()
+            .child(
+                theme::type_card_heading(div())
+                    .child(rust_i18n::t!("models.section_runtime").into_owned()),
+            )
+            .child(setting_row(
+                rust_i18n::t!("models.vram_estimate_label").into_owned(),
+                theme::type_detail(div()).child(est_vram_text),
+            ))
+            .child(setting_row(
+                rust_i18n::t!("models.vram_available_label").into_owned(),
+                theme::type_detail(div()).child(available_vram_text),
+            ))
+            .child(setting_row(
+                rust_i18n::t!("models.context_label").into_owned(),
+                theme::type_detail(div()).child(context_text),
+            ))
+            .child(setting_row(
+                rust_i18n::t!("models.decode_label").into_owned(),
+                theme::type_detail(div()).child(decode_text),
+            ))
+            .child(setting_row(
+                rust_i18n::t!("models.quant_label").into_owned(),
+                theme::type_detail(div()).child(quant_text),
+            ))
+            .child(
+                theme::type_caption(div())
+                    .whitespace_normal()
+                    .child(rust_i18n::t!("models.estimate_note").into_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme::s_6())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .p(theme::s_4())
+                            .bg(theme::wash())
+                            .border(theme::border_1())
+                            .border_color(theme::line())
+                            .rounded(theme::r_4())
+                            .child(theme::type_caption(div()).child(vision_label)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .p(theme::s_4())
+                            .bg(theme::wash())
+                            .border(theme::border_1())
+                            .border_color(theme::line())
+                            .rounded(theme::r_4())
+                            .child(theme::type_caption(div()).child(mtp_label)),
+                    ),
+            );
+        // --- API access section --------------------------------------------------------------
+        let mut api_section = div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_4())
+            .w_full()
+            .min_w_0()
+            .child(
+                theme::type_card_heading(div())
+                    .child(rust_i18n::t!("models.section_api").into_owned()),
+            );
+
+        match &row.hash {
+            None => {
+                api_section = api_section.child(
+                    theme::type_caption(div())
+                        .whitespace_normal()
+                        .child(rust_i18n::t!("api_models.model_indexing").into_owned()),
+                );
+            }
+            Some(hash) => {
+                let alias_text = row
+                    .alias
+                    .as_deref()
+                    .map_or_else(|| "\u{2014}".to_owned(), str::to_owned);
+                let is_editing = matches!(
+                    &self.api_alias_edit,
+                    Some(ApiAliasEditTarget::Model { hash: active }) if *active == *hash
+                );
+                let mut alias_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme::s_6())
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        theme::type_detail(div())
+                            .child(rust_i18n::t!("api_models.alias_label").into_owned()),
+                    )
+                    .child(theme::type_mono(div()).child(alias_text));
+                if is_editing {
+                    let hash_for_save = hash.clone();
+                    alias_row = alias_row
+                        .child(div().flex_1().min_w_0().child(self.api_alias_input.clone()))
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(
+                                    "btn-ws-alias-save",
+                                    rust_i18n::t!("api_models.save_alias").into_owned(),
+                                )
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        this.save_api_alias(&hash_for_save, cx);
+                                    },
+                                )),
+                            ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(
+                                    "btn-ws-alias-cancel",
+                                    rust_i18n::t!("api_models.cancel").into_owned(),
+                                )
+                                .variant(ButtonVariant::Subtle)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.cancel_api_alias_edit(cx);
+                                    },
+                                )),
+                            ),
+                        );
+                } else {
+                    let hash_for_button = hash.clone();
+                    alias_row = alias_row.child(
+                        div().flex_shrink_0().child(
+                            Button::new(
+                                "btn-ws-alias-edit",
+                                rust_i18n::t!("api_models.edit_alias").into_owned(),
+                            )
+                            .variant(ButtonVariant::Standard)
+                            .size(ButtonSize::Small)
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.start_api_alias_edit(
+                                        ApiAliasEditTarget::Model {
+                                            hash: hash_for_button.clone(),
+                                        },
+                                        &hash_for_button,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                    );
+                }
+                api_section = api_section.child(alias_row);
+
+                // The auto-load default toggle needs both an alias and an indexed hash;
+                // an unindexed model shows neither control.
+                if let Some(alias_text) = row.alias.clone() {
+                    let hash_for_default = hash.clone();
+                    let default_label = if row.is_auto_default {
+                        rust_i18n::t!("api_models.clear_default").into_owned()
+                    } else {
+                        rust_i18n::t!("api_models.set_default").into_owned()
+                    };
+                    let is_default = row.is_auto_default;
+                    api_section = api_section.child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-ws-auto-default", default_label)
+                                .variant(if is_default {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Standard
+                                })
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.toggle_api_auto_default(
+                                        &alias_text,
+                                        &hash_for_default,
+                                        is_default,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Last successful chat timestamp (indexed models only), mirroring the API panel info.
+        if row.hash.is_some() {
+            let status_line = if row.last_success_unix_ms == 0 {
+                rust_i18n::t!("api_models.never_success").into_owned()
+            } else {
+                rust_i18n::t!("api_models.last_success")
+                    .replace("{time}", &format_unix_ms_utc(row.last_success_unix_ms))
+            };
+            api_section = api_section.child(
+                theme::type_caption(div())
+                    .whitespace_normal()
+                    .child(status_line),
+            );
+        }
+
+        // Global idle auto-unload controls live here (store semantics are global, not per model).
+        let current_minutes = self.api_runtime.idle_unload_minutes();
+        let mut unload_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::s_6());
+        for minutes in api_models::IDLE_UNLOAD_OPTIONS {
+            let label = if minutes == 0 {
+                rust_i18n::t!("api_models.unload_off").into_owned()
+            } else {
+                rust_i18n::t!("api_models.unload_minutes")
+                    .replace("{minutes}", &minutes.to_string())
+            };
+            let selected = current_minutes == minutes;
+            unload_row = unload_row.child(
+                div().flex_shrink_0().child(
+                    Button::new(format!("btn-api-unload-{minutes}"), label)
+                        .variant(if selected {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Standard
+                        })
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            if let Err(err) = this.api_runtime.set_idle_unload_minutes(minutes) {
+                                this.api_notice = Some(err);
+                            } else {
+                                this.api_notice = None;
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        api_section = api_section.child(setting_row(
+            rust_i18n::t!("api_models.unload_label").into_owned(),
+            unload_row,
+        ));
+        if let Some(notice) = &self.api_notice {
+            api_section = api_section.child(
+                theme::type_detail(div())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(notice.clone()),
+            );
+        }
+        api_section = api_section.child(
+            theme::type_caption(div())
+                .whitespace_normal()
+                .child(rust_i18n::t!("models.alias_hint").into_owned()),
+        );
+
+        // --- Launch config section -------------------------------------------------------------
+        let preset_names = row.preset_names.clone();
+        let default_preset = row.default_preset.clone();
+        let mut preset_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::s_6());
+        if preset_names.is_empty() {
+            preset_row = preset_row.child(
+                theme::type_caption(div())
+                    .child(rust_i18n::t!("models.preset_unbound").into_owned()),
+            );
+        }
+        for (idx, preset_name) in preset_names.iter().enumerate() {
+            let is_default = default_preset
+                .as_deref()
+                .is_some_and(|current| current.eq_ignore_ascii_case(preset_name));
+            let path_for_click = row.path.clone();
+            let name_for_default = preset_name.clone();
+            preset_row = preset_row.child(
+                div().flex_shrink_0().child(
+                    Button::new(format!("btn-ws-preset-{idx}"), preset_name.clone())
+                        .variant(if is_default {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Standard
+                        })
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.workspace_apply_preset(
+                                &path_for_click,
+                                Some(name_for_default.clone()),
+                                cx,
+                            );
+                        })),
+                ),
+            );
+        }
+        let mut launch_section = div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_4())
+            .w_full()
+            .min_w_0()
+            .child(
+                theme::type_card_heading(div())
+                    .child(rust_i18n::t!("models.section_launch").into_owned()),
+            )
+            .child(setting_row(
+                rust_i18n::t!("models.default_preset_label").into_owned(),
+                preset_row,
+            ));
+        if !preset_names.is_empty() {
+            launch_section = launch_section.child(
+                theme::type_caption(div()).child(
+                    rust_i18n::t!("models.presets_count")
+                        .replace("{count}", &preset_names.len().to_string()),
+                ),
+            );
+        }
+        match &row.bound_config {
+            Some(config_path) => {
+                launch_section = launch_section.child(
+                    theme::type_mono(div())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(config_path.display().to_string()),
+                );
+            }
+            None => {
+                launch_section = launch_section.child(
+                    theme::type_caption(div())
+                        .whitespace_normal()
+                        .child(rust_i18n::t!("models.config_missing").into_owned()),
+                );
+            }
+        }
+
+        let path_for_edit = row.path.clone();
+        let path_for_new = row.path.clone();
+        let path_for_studio = row.path.clone();
+        let has_config = row.bound_config.is_some();
+        let mut launch_buttons = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::s_6());
+        if has_config {
+            launch_buttons = launch_buttons.child(
+                div().flex_shrink_0().child(
+                    Button::new(
+                        "btn-ws-edit-config",
+                        rust_i18n::t!("models.edit_config").into_owned(),
+                    )
+                    .variant(ButtonVariant::Standard)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_config_studio(Some(path_for_edit.clone()), false, cx);
+                    })),
+                ),
+            );
+        }
+        launch_buttons = launch_buttons
+            .child(
+                div().flex_shrink_0().child(
+                    Button::new(
+                        "btn-ws-new-config",
+                        rust_i18n::t!("models.new_config").into_owned(),
+                    )
+                    .variant(ButtonVariant::Standard)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_config_studio(Some(path_for_new.clone()), true, cx);
+                    })),
+                ),
+            )
+            .child(
+                div().flex_shrink_0().child(
+                    Button::new(
+                        "btn-ws-open-studio",
+                        rust_i18n::t!("models.open_studio").into_owned(),
+                    )
+                    .variant(ButtonVariant::Standard)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_config_studio(Some(path_for_studio.clone()), false, cx);
+                    })),
+                ),
+            );
+        launch_section = launch_section.child(launch_buttons);
+
+        // Launch-command preview (read-only) mirrors the Workbench Plan-A command bar.
+        let cmd_open = self.models_cmd_open;
+        let cmd_label = if cmd_open {
+            rust_i18n::t!("models.hide_launch_cmd").into_owned()
+        } else {
+            rust_i18n::t!("models.view_launch_cmd").into_owned()
+        };
+        launch_section = launch_section.child(
+            div().flex_shrink_0().child(
+                Button::new("btn-ws-toggle-cmd", cmd_label)
+                    .variant(ButtonVariant::Standard)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.models_cmd_open = !this.models_cmd_open;
+                        cx.notify();
+                    })),
+            ),
+        );
+        if cmd_open {
+            let preset_args = default_preset.as_deref().and_then(|name| {
+                self.presets
+                    .find_preset(&row.path, name)
+                    .map(|preset| preset.extra_args.clone())
+            });
+            let internal_port = self.settings.gateway_port.saturating_add(1);
+            let command = default_launch_preview_plan_a(
+                Some(&row.path),
+                row.bound_config.as_deref(),
+                preset_args.as_deref(),
+                internal_port,
+            )
+            .unwrap_or_default();
+            launch_section = launch_section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(theme::s_8())
+                    .bg(theme::wash())
+                    .border(theme::border_1())
+                    .border_color(theme::line())
+                    .rounded(theme::r_8())
+                    .child(
+                        theme::type_mono(div())
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(command),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_12())
+            .w_full()
+            .min_w_0()
+            .p(theme::s_12())
+            .bg(theme::card())
+            .border(theme::border_1())
+            .border_color(theme::line())
+            .rounded(theme::r_8())
+            .child(header)
+            .child(runtime_section)
+            .child(api_section)
+            .child(launch_section)
+    }
+
+    /// Selects `path` as the launch model and starts the engine through the Workbench path.
+    fn workspace_start_model(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(target) = self.settings.library_models.iter().find_map(|entry| {
+            entry
+                .eq_ignore_ascii_case(path)
+                .then(|| PathBuf::from(entry.as_str()))
+        }) else {
+            return;
+        };
+        self.select_model_path(target, cx);
+        self.start_engine(cx);
+    }
+
+    /// Toggles the pin state of `path` in the persisted settings.
+    fn toggle_pin_model(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .settings
+            .pinned_models
+            .iter()
+            .position(|entry| entry.eq_ignore_ascii_case(path))
+        {
+            self.settings.pinned_models.remove(pos);
+        } else {
+            self.settings.pinned_models.push(path.to_owned());
+        }
+        self.persist_settings();
+        cx.notify();
+    }
+
+    /// Binds `preset_name` (or clears the binding with `None`) as the model default and
+    /// re-selects the model so the launch context follows the new default preset.
+    fn workspace_apply_preset(
+        &mut self,
+        path: &std::path::Path,
+        preset_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.presets.set_model_default(path, preset_name.as_deref()) {
+            Ok(()) => self.persist_presets(),
+            Err(err) => {
+                self.api_notice = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        }
+        self.select_model_path(path.to_path_buf(), cx);
+    }
+
+    /// Copies the model file path to the clipboard and confirms via the API notice slot.
+    fn copy_model_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            path.to_string_lossy().into_owned(),
+        ));
+        self.api_notice = Some(rust_i18n::t!("models.path_copied").into_owned());
+        cx.notify();
+    }
     fn export_logs_to_file(&self) {
         let log_lines = self.supervisor.logs();
         let fallback_log_file = self.supervisor.log_file_path().to_path_buf();
@@ -5090,298 +6382,6 @@ impl BasaltShell {
             }
         }
         Some(row)
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "composes the API model alias rows, auto-load defaults, and idle unload controls"
-    )]
-    fn render_api_models_card(&self, cx: &mut Context<Self>) -> Card {
-        let rows = self.api_runtime.ui_rows();
-        let current_minutes = self.api_runtime.idle_unload_minutes();
-        let mut unload_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(theme::s_6());
-        for minutes in api_models::IDLE_UNLOAD_OPTIONS {
-            let label = if minutes == 0 {
-                rust_i18n::t!("api_models.unload_off").into_owned()
-            } else {
-                rust_i18n::t!("api_models.unload_minutes")
-                    .replace("{minutes}", &minutes.to_string())
-            };
-            let selected = current_minutes == minutes;
-            unload_row = unload_row.child(
-                div().flex_shrink_0().child(
-                    Button::new(format!("btn-api-unload-{minutes}"), label)
-                        .variant(if selected {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Standard
-                        })
-                        .size(ButtonSize::Small)
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            if let Err(err) = this.api_runtime.set_idle_unload_minutes(minutes) {
-                                this.api_notice = Some(err);
-                            } else {
-                                this.api_notice = None;
-                            }
-                            cx.notify();
-                        })),
-                ),
-            );
-        }
-
-        let help_button = Button::new(
-            "btn-settings-api-help",
-            rust_i18n::t!("api_models.help_button").into_owned(),
-        )
-        .variant(if self.api_help_open {
-            ButtonVariant::Primary
-        } else {
-            ButtonVariant::Standard
-        })
-        .size(ButtonSize::Small)
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.toggle_api_help(cx);
-        }));
-
-        let source_banner =
-            rust_i18n::t!("api_models.source_banner").replace("{count}", &rows.len().to_string());
-        let mut card = Card::new()
-            .heading(rust_i18n::t!("api_models.settings_title").into_owned())
-            .description(rust_i18n::t!("api_models.settings_desc").into_owned())
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .p(theme::s_8())
-                    .bg(theme::wash())
-                    .border(theme::border_1())
-                    .border_color(theme::line())
-                    .rounded(theme::r_8())
-                    .child(
-                        theme::type_detail(div())
-                            .whitespace_normal()
-                            .child(source_banner),
-                    ),
-            )
-            .child(setting_row(
-                rust_i18n::t!("api_models.unload_label").into_owned(),
-                unload_row,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme::s_8())
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        theme::type_detail(div())
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(rust_i18n::t!("api_models.help_rules").into_owned()),
-                    )
-                    .child(div().flex_shrink_0().child(help_button)),
-            );
-
-        if let Some(notice) = &self.api_notice {
-            card = card.child(
-                theme::type_detail(div())
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .child(notice.clone()),
-            );
-        }
-
-        if rows.is_empty() {
-            card = card.child(
-                theme::type_detail(div())
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .child(rust_i18n::t!("api_models.empty_rows").into_owned()),
-            );
-        }
-
-        for row in rows {
-            let short = lifecycle::short_hash(&row.hash);
-            let hash = row.hash.clone();
-            let hash_for_edit = row.hash.clone();
-            let alias = row.alias.clone();
-            let is_default = row.is_auto_default;
-            let is_editing = matches!(
-                &self.api_alias_edit,
-                Some(ApiAliasEditTarget::Model { hash: active }) if *active == row.hash
-            );
-
-            let mut badges: Vec<String> = Vec::new();
-            if row.is_running {
-                badges.push(rust_i18n::t!("api_models.badge_running").into_owned());
-            }
-            if row.is_loading {
-                badges.push(rust_i18n::t!("api_models.badge_loading").into_owned());
-            }
-            if is_default {
-                badges.push(rust_i18n::t!("api_models.badge_default").into_owned());
-            }
-            let status_line = if row.last_success_unix_ms == 0 {
-                rust_i18n::t!("api_models.never_success").into_owned()
-            } else {
-                rust_i18n::t!("api_models.last_success")
-                    .replace("{time}", &format_unix_ms_utc(row.last_success_unix_ms))
-            };
-            let mut left = div()
-                .flex()
-                .flex_col()
-                .gap(theme::s_2())
-                .flex_1()
-                .min_w_0()
-                .child(theme::type_dense(div()).child(format!("{}  ·  {}", row.name, short)))
-                .child(
-                    theme::type_mono(div())
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(row.path.display().to_string()),
-                )
-                .child(theme::type_detail(div()).child(format!(
-                    "{}: {}",
-                    rust_i18n::t!("api_models.alias_label"),
-                    alias
-                )));
-            if !badges.is_empty() {
-                left = left.child(theme::type_caption(div()).child(badges.join(" · ")));
-            }
-            left = left.child(theme::type_caption(div()).child(status_line));
-
-            let mut right = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(theme::s_6());
-            let default_label = if is_default {
-                rust_i18n::t!("api_models.clear_default").into_owned()
-            } else {
-                rust_i18n::t!("api_models.set_default").into_owned()
-            };
-            let alias_for_default = alias;
-            let hash_for_default = hash.clone();
-            right = right.child(
-                Button::new(format!("btn-api-default-{short}"), default_label)
-                    .variant(if is_default {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Standard
-                    })
-                    .size(ButtonSize::Small)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.toggle_api_auto_default(
-                            &alias_for_default,
-                            &hash_for_default,
-                            is_default,
-                            cx,
-                        );
-                    })),
-            );
-            if !is_editing {
-                let hash_for_button = hash_for_edit;
-                right = right.child(
-                    Button::new(
-                        format!("btn-api-alias-edit-{short}"),
-                        rust_i18n::t!("api_models.edit_alias").into_owned(),
-                    )
-                    .variant(ButtonVariant::Standard)
-                    .size(ButtonSize::Small)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.start_api_alias_edit(
-                            ApiAliasEditTarget::Model {
-                                hash: hash_for_button.clone(),
-                            },
-                            &hash_for_button,
-                            cx,
-                        );
-                    })),
-                );
-            }
-
-            let mut row_el = div()
-                .flex()
-                .flex_col()
-                .gap(theme::s_6())
-                .w_full()
-                .min_w_0()
-                .p(theme::s_8())
-                .bg(theme::wash())
-                .border(theme::border_1())
-                .border_color(theme::line())
-                .rounded(theme::r_8())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .justify_between()
-                        .gap(theme::s_8())
-                        .w_full()
-                        .min_w_0()
-                        .child(left)
-                        .child(right),
-                );
-            if is_editing {
-                let hash_for_save = hash;
-                row_el = row_el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap(theme::s_8())
-                        .child(div().flex_1().min_w_0().child(self.api_alias_input.clone()))
-                        .child(
-                            div().flex_shrink_0().child(
-                                Button::new(
-                                    format!("btn-api-alias-save-{short}"),
-                                    rust_i18n::t!("api_models.save_alias").into_owned(),
-                                )
-                                .variant(ButtonVariant::Primary)
-                                .size(ButtonSize::Small)
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
-                                        this.save_api_alias(&hash_for_save, cx);
-                                    },
-                                )),
-                            ),
-                        )
-                        .child(
-                            div().flex_shrink_0().child(
-                                Button::new(
-                                    format!("btn-api-alias-cancel-{short}"),
-                                    rust_i18n::t!("api_models.cancel").into_owned(),
-                                )
-                                .variant(ButtonVariant::Subtle)
-                                .size(ButtonSize::Small)
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.cancel_api_alias_edit(cx);
-                                    },
-                                )),
-                            ),
-                        ),
-                );
-            }
-            card = card.child(row_el);
-        }
-        card
     }
 
     #[expect(
@@ -7370,7 +8370,7 @@ impl Render for BasaltShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.page {
             Page::Workbench => self.render_workbench(cx).into_any_element(),
-            Page::Models => self.render_models(cx).into_any_element(),
+            Page::Models => self.render_models(window, cx).into_any_element(),
             Page::Config => self.config_studio.clone().into_any_element(),
             Page::Chat => self.chat_pane.clone().into_any_element(),
             Page::Logs => monitor::render_monitor_page(self, cx).into_any_element(),
@@ -7442,6 +8442,27 @@ fn setting_row(label: String, control: impl IntoElement) -> impl IntoElement {
         .justify_between()
         .child(theme::type_dense(div()).child(label))
         .child(control)
+}
+
+/// Renders one summary card of the Models workspace stats strip.
+fn workspace_stat_card(label: &str, value: String) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(theme::s_32() * 4.0)
+        .flex()
+        .flex_col()
+        .gap(theme::s_2())
+        .p(theme::s_12())
+        .bg(theme::card())
+        .border(theme::border_1())
+        .border_color(theme::line())
+        .rounded(theme::r_8())
+        .child(theme::type_caption(div()).child(label.to_owned()))
+        .child(
+            theme::type_detail(div())
+                .font_weight(theme::FW_STRONG)
+                .child(value),
+        )
 }
 
 const MODEL_FLAG: &str = "--model ";
@@ -7695,6 +8716,7 @@ fn api_state_label(state: &str) -> String {
     rust_i18n::t!(key).into_owned()
 }
 
+/// Formats a Unix epoch millisecond timestamp as a fixed UTC timestamp string.
 fn format_unix_ms_utc(ms: u64) -> String {
     let secs = ms / 1000;
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
