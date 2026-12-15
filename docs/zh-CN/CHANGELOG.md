@@ -15,6 +15,7 @@
 - 空闲自动卸载 watchdog 默认 30 分钟（关闭 / 5 / 15 / 30 / 60），仅以完成的 `/v1/chat/completions` 为活动依据，有 in-flight 请求时绝不触发。
 - 设置页「API 模型」面板、工作台别名快捷编辑，以及“API 模型”说明面板（工作台顶部与设置页）：展示实时 `/v1/models` 输出、每个别名对应的模型文件、启动配置以及默认模型与实际运行模型的对比。
 - CLI 下载器（`hfd + aria2c`、`hf CLI`、ModelScope CLI）的外挂后台下载：生成的包装脚本在 UI 进程之外按源优先级回退执行，stdout/stderr 重定向到 `.basalt-download/download.log`，结束时原子写入 `.basalt-download/download.exit` 退出码标记；`profile/downloads.json` 记录进程身份（PID + 创建时间），重开的 UI 据此接管仍在运行的下载并自动校验关闭期间已完成的任务。单文件外挂任务失败后自动回退内置 HTTP 下载器：先清理残留的 `.aria2` 和未完成 CLI 产物（保留 `.part`），将任务的 downloader 持久化为 `BuiltinHttp`，随后在 UI 进程内继续下载；若 HTTP 回退期间桌面退出，重启后任务为 `Paused`，手动「继续」会从保留的 `.part` 发送 HTTP `Range` 续传，而不会重试 CLI。未完成的多文件任务暂停，暂停/取消仍终止整棵进程树。结构化 info/debug 日志覆盖启动归一化、外挂对账、回退清理、HTTP 续传和手动继续决策。
+- 任务栏推理进度指示：只要有 `/v1/chat/completions` 请求在途（内置对话或任意外部 API 客户端均计入），即在 Windows 任务栏图标下显示原生不确定进度动画（`ITaskbarList3::SetProgressState` + `TBPF_INDETERMINATE`）；最后一个请求结束或应用退出时恢复普通运行指示。模型加载与等待阶段不触发；期望状态取自网关在途遥测，且仅在变化时调用平台 API。
 
 ### 修复
 

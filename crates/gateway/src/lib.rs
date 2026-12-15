@@ -316,6 +316,16 @@ impl GatewayHandle {
         self.telemetry.snapshot_in_flight()
     }
 
+    /// Returns `true` while at least one `/v1/chat/completions` request is still being processed.
+    ///
+    /// The desktop shell uses this to drive the native taskbar inference-progress indicator;
+    /// both the built-in chat and external API clients flow through this gateway, so one query
+    /// covers every inference trigger.
+    #[must_use]
+    pub fn has_in_flight_chat_requests(&self) -> bool {
+        self.telemetry.has_in_flight_chat_requests()
+    }
+
     /// Returns aggregate usage summary across recorded gateway requests.
     #[must_use]
     pub fn summary(&self) -> GatewaySummary {
@@ -1363,6 +1373,82 @@ mod tests {
 
         gateway.shutdown();
         mock.abort();
+    }
+
+    #[tokio::test]
+    async fn in_flight_chat_tracking_spans_external_requests() {
+        // Mock upstream that holds the response open briefly so the in-flight window stays
+        // observable while an external (non-built-in-chat) client drives the request directly.
+        async fn slow_chat() -> Response {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let stream = futures_util::stream::iter(vec![
+                Ok::<_, std::io::Error>(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_owned(),
+                ),
+                Ok("data: [DONE]\n\n".to_owned()),
+            ]);
+            let builder = axum::http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream");
+            builder
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| Response::new(Body::empty()))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock bind");
+        let mock_port = listener.local_addr().expect("mock addr").port();
+        let app = Router::new().route("/v1/chat/completions", post(slow_chat));
+        let mock = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock serve");
+        });
+
+        let mut gateway = start_gateway(0).expect("gateway");
+        gateway.set_upstream(Some(UpstreamTarget {
+            port: mock_port,
+            model_name: "mock-model".to_owned(),
+        }));
+        assert!(!gateway.has_in_flight_chat_requests());
+
+        // The external client sends a chat request over a raw socket, exactly like a
+        // third-party OpenAI-compatible caller hitting the local gateway.
+        let mut stream = TcpStream::connect(("127.0.0.1", gateway.port()))
+            .await
+            .expect("connect");
+        stream
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await
+            .expect("write");
+        stream.flush().await.expect("flush");
+
+        for _ in 0..80 {
+            if gateway.has_in_flight_chat_requests() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            gateway.has_in_flight_chat_requests(),
+            "external chat request must be tracked in flight"
+        );
+        assert_eq!(gateway.in_flight_requests().len(), 1);
+
+        // Reading the response to completion finalizes the request and clears the flag.
+        let body = read_all(&mut stream).await;
+        assert!(body.contains("data: [DONE]"), "{body}");
+        for _ in 0..80 {
+            if !gateway.has_in_flight_chat_requests() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!gateway.has_in_flight_chat_requests());
+        assert!(gateway.in_flight_requests().is_empty());
+
+        gateway.shutdown();
+        let _ = tokio::time::timeout(Duration::from_millis(500), mock).await;
     }
 
     #[test]

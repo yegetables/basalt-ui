@@ -68,6 +68,7 @@ mod config_editor;
 mod hub;
 mod lifecycle;
 mod monitor;
+mod taskbar_progress;
 use api_models::ConfigAliasChange;
 use basalt_ui::components::{
     Button, ButtonSize, ButtonVariant, Card, NavItem, SegmentOption, segmented_track,
@@ -86,6 +87,7 @@ use hub::HubPane;
 use lifecycle::ApiRuntime;
 use monitor::MonitorState;
 use parking_lot::Mutex;
+use taskbar_progress::TaskbarProgressSync;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -249,6 +251,7 @@ pub struct BasaltShell {
     pending_gateway_models: Arc<Mutex<Option<Vec<String>>>>,
     last_gateway_req_count: u64,
     last_in_flight_count: usize,
+    taskbar_progress: TaskbarProgressSync,
     anim_phase: u64,
     python_env_report: Option<PythonEnvReport>,
     python_env_probing: bool,
@@ -558,6 +561,7 @@ impl BasaltShell {
             pending_gateway_models: Arc::new(Mutex::new(None)),
             last_gateway_req_count: 0,
             last_in_flight_count: 0,
+            taskbar_progress: TaskbarProgressSync::default(),
             anim_phase: 0,
             python_env_report: None,
             python_env_probing: false,
@@ -1111,6 +1115,13 @@ impl BasaltShell {
                             }
                             shell.last_in_flight_count = in_flight_count;
                         }
+                        // Mirror gateway inference activity into the native taskbar progress
+                        // indicator; the platform call only fires when the state changes.
+                        let chat_in_flight = shell
+                            .gateway
+                            .as_ref()
+                            .is_some_and(GatewayHandle::has_in_flight_chat_requests);
+                        shell.taskbar_progress.sync(chat_in_flight);
 
                         if log_count != shell.last_log_count {
                             shell.last_log_count = log_count;
@@ -7738,6 +7749,8 @@ pub fn run() -> ExitCode {
             if !quit_handoff.load(Ordering::Relaxed) {
                 quit_supervisor.stop();
             }
+            // Restore the plain taskbar indicator in case inference was still active at exit.
+            let _ = basalt_platform::taskbar::set_taskbar_progress(false);
             async {}
         })
         .detach();

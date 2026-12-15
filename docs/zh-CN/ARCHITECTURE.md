@@ -13,12 +13,12 @@ Basalt UI 采用分层 Rust Workspace 架构。**每个 crate 仅在对应功能
 | Crate | 核心职责 | 依赖 |
 | --- | --- | --- |
 | `basalt-core` | 纯领域模型：硬件事实、模型元数据、显存估算、应用设置、启动预设（`presets.json`）、`.launch.json` 结构与校验 | *（无）* |
-| `basalt-platform` | 操作系统集成（隐藏在平台无关类型后）：便携优先的 `profile/` 与 `data/` 目录解析（只读目录时自动回退系统用户目录）、Job Object（防止引擎僵尸进程；外挂下载使用非 kill-on-close 的命名 Job Object 以便整树终止）、重定向日志的脱离式子进程启动、进程身份探测（PID + 创建时间）与进程树终止、NVML/显卡与硬件遥测探测、系统托盘与开机登录启动注册、原生选择器对话框、本机网络接口枚举与局域网感知端点 URL、本地时间格式化 | `basalt-core` |
+| `basalt-platform` | 操作系统集成（隐藏在平台无关类型后）：便携优先的 `profile/` 与 `data/` 目录解析（只读目录时自动回退系统用户目录）、Job Object（防止引擎僵尸进程；外挂下载使用非 kill-on-close 的命名 Job Object 以便整树终止）、重定向日志的脱离式子进程启动、进程身份探测（PID + 创建时间）与进程树终止、NVML/显卡与硬件遥测探测、系统托盘与开机登录启动注册、原生任务栏进度指示（ITaskbarList3 不确定进度动画）、原生选择器对话框、本机网络接口枚举与局域网感知端点 URL、本地时间格式化 | `basalt-core` |
 | `basalt-ui` | GPUI 设计系统：`theme` Token、可复用 `RenderOnce` 控件、Argus 风格遥测组件（`metrics`）与可编辑文本框（`text_input`） | `basalt-core` |
 | `basalt-engines` | 纯描述式 `Engine` 契约 + **Basalt** 一等公民适配器 + 进程监管、健康轮询、日志采集；`basalt_config.json` v2 生成、引号感知的自定义启动参数、Python venv/依赖安装（uv 优先）、CLI 工具链探测与多源下载器（进程内执行器 + 外挂包装脚本生成器）、Basalt 发行版更新器（gh CLI 优先，HTTPS 回退）、Basalt UI 自更新器（GitHub Releases 检测带超时、镜像感知的分阶段下载、SHA-256 校验）；预留 `llama.cpp` 等后续扩展 | `basalt-core`、`basalt-platform` |
-| `basalt-gateway` | 本机 HTTP API 服务，默认绑定 `127.0.0.1:15554`：OpenAI Chat 兼容 `/v1/models` 与 `/v1/chat/completions`（支持流式 SSE）、`/health` 探活、Bearer API Key 鉴权与逐请求遥测（JSON 导出）；可选 `ModelHost` 回调支持按别名按需自动加载、请求成功/活动追踪与按引擎状态最小化 `/v1/models`；另含后台 HTTP 客户端（模型发现、流式对话、图片附件），供内置对话页使用 | `basalt-core`、`basalt-engines` |
+| `basalt-gateway` | 本机 HTTP API 服务，默认绑定 `127.0.0.1:15554`：OpenAI Chat 兼容 `/v1/models` 与 `/v1/chat/completions`（支持流式 SSE）、`/health` 探活、Bearer API Key 鉴权与逐请求遥测（JSON 导出）、在途 `/v1/chat/completions` 请求实时查询（供任务栏进度指示）；可选 `ModelHost` 回调支持按别名按需自动加载、请求成功/活动追踪与按引擎状态最小化 `/v1/models`；另含后台 HTTP 客户端（模型发现、流式对话、图片附件），供内置对话页使用 | `basalt-core`、`basalt-engines` |
 | `basalt-hub` | HF Mirror（默认）/ Hugging Face / ModelScope 模型检索、仅读文件头的显存预检、断点续传与 SHA-256 校验下载、持久化下载管理与外挂运行记录/对账（纯证据判定规则）、识别 `.aria2`/`.part` 旁文件的外部投喂检测与日志尾部读取 | `basalt-core` |
-| `basalt-app` | 桌面应用主程序：GPUI 窗口、侧边栏导航、视图状态、后台任务调度与可执行入口；内置对话页、网关监控页、模型中心、Basalt 配置编辑器与设置页（含 API 模型别名/自动加载默认/空闲自动卸载、API 模型说明面板，以及软件自更新与关于） | 以上全部 |
+| `basalt-app` | 桌面应用主程序：GPUI 窗口、侧边栏导航、视图状态、后台任务调度、可执行入口与 Windows 任务栏推理进度指示（由网关在途对话请求驱动）；内置对话页、网关监控页、模型中心、Basalt 配置编辑器与设置页（含 API 模型别名/自动加载默认/空闲自动卸载、API 模型说明面板，以及软件自更新与关于） | 以上全部 |
 
 `basalt-app` 拆分为库（`basalt_app`）+ 极薄的 `main.rs`（仅调用 `basalt_app::run()`），便于集成测试直接覆盖应用逻辑。
 
@@ -67,6 +67,6 @@ Basalt UI 采用分层 Rust Workspace 架构。**每个 crate 仅在对应功能
 - **遥测条与自定义参数启动器**：工作台实时硬件遥测磁贴/迷你折线图、引号感知的自定义启动参数、实时引擎日志。
 - **OpenAI Chat 网关与内置对话**：固定 `127.0.0.1:15554` 网关 + 内置对话页（多会话、流式输出、推理块、图片附件、多行输入框：`Enter` 换行 / `Ctrl+Enter` 发送）+ 客户端接入指引。
 - **模型中心与 Windows 发布打包**：HF Mirror（默认）/ Hugging Face / ModelScope 检索、下载前显存预检、断点续传与 SHA-256 校验、持久化下载管理（CLI 下载器 `hfd + aria2c`、`hf CLI`、ModelScope CLI 在独立后台进程中运行，无缝重启/更新 UI 或完全退出软件后仍继续；重开时接管存活运行并校验关闭期间完成的任务；单文件 CLI 失败自动回退进程内 HTTP，并把 `BuiltinHttp` 持久化到任务，重启后手动「继续」从 `.part` 通过 Range 续传）、绿色便携 ZIP 打包（支持覆盖更新并完整保留 `profile/` 与 `data/`），以及按用户安装的 MSI 安装包。
-- **加固与维护**：Basalt 引擎发行版更新器与无缝重启交接、Basalt UI 自更新器（每日自动检测、自动下载并原地替换、失败回退发布页链接）、CLI 工具链探测/下载器、Python venv 安装器（uv 优先）、系统托盘与开机登录启动、命名 Bearer API Key 鉴权、网关遥测与监控页、Basalt 配置编辑器与「关于」卡片。
+- **加固与维护**：Basalt 引擎发行版更新器与无缝重启交接、Basalt UI 自更新器（每日自动检测、自动下载并原地替换、失败回退发布页链接）、CLI 工具链探测/下载器、Python venv 安装器（uv 优先）、系统托盘与开机登录启动、任务栏推理进度指示、命名 Bearer API Key 鉴权、网关遥测与监控页、Basalt 配置编辑器与「关于」卡片。
 
 *（后续规划：多实例并行路由、内建测速基准、`llama.cpp` 及其他引擎适配器。）*
