@@ -266,6 +266,7 @@ pub struct TextInput {
     submitted: bool,
     borderless: bool,
     multiline: bool,
+    multiline_height: Option<Pixels>,
     layout_cache: LayoutCache,
 }
 
@@ -297,6 +298,7 @@ impl TextInput {
             submitted: false,
             borderless: false,
             multiline: false,
+            multiline_height: None,
             layout_cache: Arc::new(Mutex::new(None)),
         };
 
@@ -376,6 +378,13 @@ impl TextInput {
     #[must_use]
     pub fn with_multiline(mut self, multiline: bool) -> Self {
         self.multiline = multiline;
+        self
+    }
+
+    /// Overrides the fixed height of a multi-line input (defaults to three text rows).
+    #[must_use]
+    pub fn with_multiline_height(mut self, height: Pixels) -> Self {
+        self.multiline_height = Some(height);
         self
     }
 
@@ -921,7 +930,7 @@ impl Render for TextInput {
 
         let multiline = self.multiline;
         let input_height = if multiline {
-            theme::s_20() * 3.0
+            self.multiline_height.unwrap_or_else(|| theme::s_20() * 3.0)
         } else {
             theme::s_20()
         };

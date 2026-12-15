@@ -543,6 +543,20 @@ pub fn wash_strong() -> Hsla {
     blend(p.ink, p.surface, p.a_wash_strong)
 }
 
+/// Dimming wash painted behind modal dialogs so the dialog reads as a raised layer.
+pub fn modal_backdrop() -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: if matches!(theme_mode(), ThemeMode::Light) {
+            0.42
+        } else {
+            0.58
+        },
+    }
+}
+
 /// Disabled filled control background.
 pub fn fill_disabled() -> Hsla {
     let p = palette();
