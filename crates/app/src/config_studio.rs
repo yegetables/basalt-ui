@@ -32,398 +32,18 @@ use gpui::{
 };
 use parking_lot::Mutex;
 
-use crate::api_models::{ConfigAliasChange, MAX_ALIAS_LEN, path_key};
+use crate::api_models::{ConfigAliasChange, path_key};
 use crate::config_editor::GpuChoice;
 
 /// Interval between throttled config-directory rescans and external-change checks.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Config field keys edited by the studio form, in display order.
-const FIELD_KEYS: [&str; 20] = [
-    "alias",
-    "gpu",
-    "gpu-mode",
-    "kv",
-    "drafter",
-    "vision",
-    "max-context",
-    "prefill",
-    "expert-cache",
-    "resident-budget-gib",
-    "mmap-experts",
-    "resident-experts",
-    "fit-max-tokens",
-    "reasoning-effort",
-    "reasoning-budget-tokens",
-    "temperature",
-    "top-p",
-    "top-k",
-    "min-p",
-    "repetition-penalty",
-];
+mod validation;
 
-/// Valid values for enum-shaped config fields (empty string means "auto/unset").
-const ENUM_OPTIONS: [(&str, &[&str]); 5] = [
-    ("gpu-mode", &["peer", "split", "tensor", "pool"]),
-    ("kv", &["fp16", "int8", "fp8", "nvfp4", "k8v4", "k8v5"]),
-    ("drafter", &["mtp", "dflash2", "dmtp"]),
-    ("vision", &["dynamic", "cpu"]),
-    (
-        "reasoning-effort",
-        &["none", "low", "medium", "high", "xhigh", "max"],
-    ),
-];
-
-/// Recommended upper bound for `max-context` beyond which a warning is raised.
-const MAX_CONTEXT_WARN: u64 = 32_768;
-
-/// One validation finding attached to a form field key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StudioIssue {
-    /// Field key from `FIELD_KEYS`.
-    pub field: &'static str,
-    /// i18n key describing the problem (rendered through `rust_i18n::t!`).
-    pub message_key: &'static str,
-}
-
-/// Validation result for one draft config: blocking errors plus soft warnings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StudioValidation {
-    /// Errors that block saving.
-    pub errors: Vec<StudioIssue>,
-    /// Warnings that never block saving.
-    pub warnings: Vec<StudioIssue>,
-}
-
-impl StudioValidation {
-    /// Returns the error message key for a field, if the field has one.
-    #[must_use]
-    pub(crate) fn error_for(&self, field: &str) -> Option<&'static str> {
-        self.errors
-            .iter()
-            .find(|issue| issue.field == field)
-            .map(|issue| issue.message_key)
-    }
-
-    /// Whether the draft is free of blocking errors.
-    #[must_use]
-    pub(crate) fn is_clean(&self) -> bool {
-        self.errors.is_empty()
-    }
-}
-
-/// Parses a float the way JavaScript `Number()` does for validation purposes:
-/// optional surrounding whitespace, optional sign, decimal point and exponent allowed,
-/// no hex, no `inf`/`nan` words.
-fn parse_loose_float(raw: impl AsRef<str>) -> Option<f64> {
-    let trimmed = raw.as_ref().trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    if matches!(bytes.first(), Some(b'+' | b'-')) {
-        i = 1;
-    }
-    let mut seen_digit = false;
-    let mut seen_dot = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'0'..=b'9' => seen_digit = true,
-            b'.' if !seen_dot => seen_dot = true,
-            b'e' | b'E' => {
-                // Exponent may carry a sign and must be followed by at least one digit.
-                i += 1;
-                if matches!(bytes.get(i), Some(b'+' | b'-')) {
-                    i += 1;
-                }
-                let mut exp_digits = false;
-                while matches!(bytes.get(i), Some(b'0'..=b'9')) {
-                    exp_digits = true;
-                    i += 1;
-                }
-                if !exp_digits {
-                    return None;
-                }
-                return trimmed.parse::<f64>().ok();
-            }
-            _ => return None,
-        }
-        i += 1;
-    }
-    if !seen_digit {
-        return None;
-    }
-    trimmed.parse::<f64>().ok()
-}
-
-/// Parses an unsigned integer written as plain decimal digits.
-fn parse_plain_uint(raw: impl AsRef<str>) -> Option<u64> {
-    let trimmed = raw.as_ref().trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    trimmed.parse::<u64>().ok()
-}
-
-/// Validates one draft config. Mirrors the prototype semantics: alias and the four
-/// sampling defaults are required; every other field is optional but validated when set.
-#[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one flat validation chain over every config field"
-)]
-pub(crate) fn validate_studio_config(cfg: &EditableBasaltConfig) -> StudioValidation {
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-
-    // Alias: required, bounded length, no control chars / quotes / backslashes.
-    let alias = cfg.alias.trim();
-    if alias.is_empty() {
-        errors.push(StudioIssue {
-            field: "alias",
-            message_key: "config_studio.err_alias_empty",
-        });
-    } else if alias
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '"' | '\\'))
-    {
-        errors.push(StudioIssue {
-            field: "alias",
-            message_key: "config_studio.err_alias_chars",
-        });
-    } else if alias.chars().count() > MAX_ALIAS_LEN {
-        errors.push(StudioIssue {
-            field: "alias",
-            message_key: "config_studio.err_alias_long",
-        });
-    }
-
-    // Optional positive integers.
-    for field in ["max-context", "prefill"] {
-        let raw = field_value(cfg, field);
-        if !raw.trim().is_empty() && parse_plain_uint(raw).is_none_or(|v| v == 0) {
-            errors.push(StudioIssue {
-                field,
-                message_key: "config_studio.err_positive_int",
-            });
-        }
-    }
-
-    // Enum-shaped fields: validated only when non-empty.
-    for (field, allowed) in ENUM_OPTIONS {
-        let raw = field_value(cfg, field).to_ascii_lowercase();
-        if !raw.is_empty() && !allowed.contains(&raw.as_str()) {
-            errors.push(StudioIssue {
-                field,
-                message_key: "config_studio.err_enum",
-            });
-        }
-    }
-
-    // temperature: required, [0, 2].
-    let temperature = field_value(cfg, "temperature");
-    match parse_loose_float(temperature) {
-        Some(v) if (0.0..=2.0).contains(&v) => {}
-        _ => errors.push(StudioIssue {
-            field: "temperature",
-            message_key: "config_studio.err_temperature",
-        }),
-    }
-
-    // top-p: required, (0, 1].
-    let top_p = field_value(cfg, "top-p");
-    match parse_loose_float(top_p) {
-        Some(v) if v > 0.0 && v <= 1.0 => {}
-        _ => errors.push(StudioIssue {
-            field: "top-p",
-            message_key: "config_studio.err_top_p",
-        }),
-    }
-
-    // top-k: optional positive integer.
-    let top_k = field_value(cfg, "top-k");
-    if !top_k.trim().is_empty() && parse_plain_uint(top_k).is_none_or(|v| v == 0) {
-        errors.push(StudioIssue {
-            field: "top-k",
-            message_key: "config_studio.err_positive_int",
-        });
-    }
-
-    // min-p: required, [0, 1].
-    let min_p = field_value(cfg, "min-p");
-    match parse_loose_float(min_p) {
-        Some(v) if (0.0..=1.0).contains(&v) => {}
-        _ => errors.push(StudioIssue {
-            field: "min-p",
-            message_key: "config_studio.err_min_p",
-        }),
-    }
-
-    // repetition-penalty: required, (0, 2].
-    let rep = field_value(cfg, "repetition-penalty");
-    match parse_loose_float(rep) {
-        Some(v) if v > 0.0 && v <= 2.0 => {}
-        _ => errors.push(StudioIssue {
-            field: "repetition-penalty",
-            message_key: "config_studio.err_rep_penalty",
-        }),
-    }
-
-    // reasoning-budget-tokens: optional non-negative integer.
-    let budget = field_value(cfg, "reasoning-budget-tokens");
-    if !budget.trim().is_empty() && parse_plain_uint(budget).is_none() {
-        errors.push(StudioIssue {
-            field: "reasoning-budget-tokens",
-            message_key: "config_studio.err_non_negative_int",
-        });
-    }
-
-    // resident-budget-gib: optional "auto" or non-negative number.
-    let resident = field_value(cfg, "resident-budget-gib");
-    if !resident.trim().is_empty()
-        && !resident.trim().eq_ignore_ascii_case("auto")
-        && parse_loose_float(resident).is_none_or(|v| v < 0.0)
-    {
-        errors.push(StudioIssue {
-            field: "resident-budget-gib",
-            message_key: "config_studio.err_resident_budget",
-        });
-    }
-
-    // Warnings (never blocking).
-    if parse_plain_uint(field_value(cfg, "max-context")).is_some_and(|v| v > MAX_CONTEXT_WARN) {
-        warnings.push(StudioIssue {
-            field: "max-context",
-            message_key: "config_studio.warn_max_context",
-        });
-    }
-    if field_value(cfg, "kv").eq_ignore_ascii_case("fp16") {
-        warnings.push(StudioIssue {
-            field: "kv",
-            message_key: "config_studio.warn_kv_fp16",
-        });
-    }
-    if cfg.mmap_experts != Some(true) {
-        warnings.push(StudioIssue {
-            field: "mmap-experts",
-            message_key: "config_studio.warn_mmap_off",
-        });
-    }
-
-    StudioValidation { errors, warnings }
-}
-
-/// Reads a string field by its `FIELD_KEYS` key.
-fn field_value(cfg: &EditableBasaltConfig, key: &str) -> String {
-    match key {
-        "alias" => cfg.alias.clone(),
-        "gpu" => cfg.gpu.clone(),
-        "gpu-mode" => cfg.gpu_mode.clone(),
-        "kv" => cfg.kv.clone(),
-        "drafter" => cfg.drafter.clone(),
-        "vision" => cfg.vision.clone(),
-        "max-context" => cfg.max_context.clone(),
-        "prefill" => cfg.prefill.clone(),
-        "expert-cache" => cfg.expert_cache.clone(),
-        "resident-budget-gib" => cfg.resident_budget_gib.clone(),
-        "mmap-experts" => match cfg.mmap_experts {
-            None => String::new(),
-            Some(v) => v.to_string(),
-        },
-        "resident-experts" => match cfg.resident_experts {
-            None => String::new(),
-            Some(v) => v.to_string(),
-        },
-        "fit-max-tokens" => match cfg.fit_max_tokens {
-            None => String::new(),
-            Some(v) => v.to_string(),
-        },
-        "reasoning-effort" => cfg.reasoning_effort.clone(),
-        "reasoning-budget-tokens" => cfg.reasoning_budget_tokens.clone(),
-        "temperature" => cfg.temperature.clone(),
-        "top-p" => cfg.top_p.clone(),
-        "top-k" => cfg.top_k.clone(),
-        "min-p" => cfg.min_p.clone(),
-        "repetition-penalty" => cfg.repetition_penalty.clone(),
-        _ => String::new(),
-    }
-}
-
-/// Writes `value` into the field addressed by `key`, trimming surrounding whitespace.
-fn set_field_value(cfg: &mut EditableBasaltConfig, key: &str, value: &str) {
-    let trimmed = value.trim();
-    match key {
-        "alias" => trimmed.clone_into(&mut cfg.alias),
-        "gpu" => trimmed.clone_into(&mut cfg.gpu),
-        "gpu-mode" => trimmed.clone_into(&mut cfg.gpu_mode),
-        "kv" => trimmed.clone_into(&mut cfg.kv),
-        "drafter" => trimmed.clone_into(&mut cfg.drafter),
-        "vision" => trimmed.clone_into(&mut cfg.vision),
-        "max-context" => trimmed.clone_into(&mut cfg.max_context),
-        "prefill" => trimmed.clone_into(&mut cfg.prefill),
-        "expert-cache" => trimmed.clone_into(&mut cfg.expert_cache),
-        "resident-budget-gib" => trimmed.clone_into(&mut cfg.resident_budget_gib),
-        "mmap-experts" => cfg.mmap_experts = parse_optional_bool(trimmed),
-        "resident-experts" => cfg.resident_experts = parse_optional_bool(trimmed),
-        "fit-max-tokens" => cfg.fit_max_tokens = parse_optional_bool(trimmed),
-        "reasoning-effort" => trimmed.clone_into(&mut cfg.reasoning_effort),
-        "reasoning-budget-tokens" => trimmed.clone_into(&mut cfg.reasoning_budget_tokens),
-        "temperature" => trimmed.clone_into(&mut cfg.temperature),
-        "top-p" => trimmed.clone_into(&mut cfg.top_p),
-        "top-k" => trimmed.clone_into(&mut cfg.top_k),
-        "min-p" => trimmed.clone_into(&mut cfg.min_p),
-        "repetition-penalty" => trimmed.clone_into(&mut cfg.repetition_penalty),
-        _ => {}
-    }
-}
-
-fn parse_optional_bool(raw: &str) -> Option<bool> {
-    match raw.trim() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-/// Returns the field keys whose value differs between baseline and draft, in
-/// `FIELD_KEYS` display order.
-#[must_use]
-pub(crate) fn changed_field_keys(
-    baseline: &EditableBasaltConfig,
-    draft: &EditableBasaltConfig,
-) -> Vec<String> {
-    FIELD_KEYS
-        .iter()
-        .copied()
-        .filter(|key| field_value(baseline, key) != field_value(draft, key))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// One old/new row in the diff modal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DiffRow {
-    /// Field key from `FIELD_KEYS`.
-    pub field: String,
-    /// Value in the "from" side (empty string renders as the empty-value label).
-    pub old: String,
-    /// Value in the "to" side.
-    pub new: String,
-}
-
-/// Builds the per-field diff rows between two configs, in display order.
-#[must_use]
-pub(crate) fn diff_rows(old: &EditableBasaltConfig, new: &EditableBasaltConfig) -> Vec<DiffRow> {
-    changed_field_keys(old, new)
-        .into_iter()
-        .map(|field| DiffRow {
-            old: field_value(old, &field),
-            new: field_value(new, &field),
-            field,
-        })
-        .collect()
-}
+use validation::{
+    DiffRow, StudioIssue, StudioValidation, changed_field_keys, diff_rows, field_value,
+    parse_optional_bool, parse_plain_uint, set_field_value, validate_studio_config,
+};
 
 /// Extracts `models[0].model` from a raw config JSON string.
 #[must_use]
@@ -813,6 +433,7 @@ enum StudioDropdown {
     Drafter,
     Vision,
     ReasoningEffort,
+    KvPool,
     FitMaxTokens,
     MmapExperts,
     ResidentExperts,
@@ -842,6 +463,7 @@ pub(crate) struct ConfigStudio {
     gpus: Vec<GpuChoice>,
     alias_input: Entity<TextInput>,
     max_context_input: Entity<TextInput>,
+    kv_pool_input: Entity<TextInput>,
     prefill_input: Entity<TextInput>,
     expert_cache_input: Entity<TextInput>,
     resident_budget_input: Entity<TextInput>,
@@ -889,6 +511,11 @@ impl ConfigStudio {
         let max_context_input = mk(
             "cs-input-max-ctx",
             rust_i18n::t!("config_studio.max_ctx_placeholder").into_owned(),
+            cx,
+        );
+        let kv_pool_input = mk(
+            "cs-input-kv-pool",
+            rust_i18n::t!("config_studio.kv_pool_placeholder").into_owned(),
             cx,
         );
         let prefill_input = mk("cs-input-prefill", "8192 / 16384".to_owned(), cx);
@@ -942,6 +569,7 @@ impl ConfigStudio {
             gpus: Vec::new(),
             alias_input,
             max_context_input,
+            kv_pool_input,
             prefill_input,
             expert_cache_input,
             resident_budget_input,
@@ -1179,6 +807,7 @@ impl ConfigStudio {
         let pairs: Vec<(&Entity<TextInput>, String)> = vec![
             (&self.alias_input, file.draft.alias.clone()),
             (&self.max_context_input, file.draft.max_context.clone()),
+            (&self.kv_pool_input, file.draft.kv_pool.clone()),
             (&self.prefill_input, file.draft.prefill.clone()),
             (&self.expert_cache_input, file.draft.expert_cache.clone()),
             (
@@ -1225,6 +854,7 @@ impl ConfigStudio {
         let pairs: Vec<(Entity<TextInput>, &'static str)> = vec![
             (self.alias_input.clone(), "alias"),
             (self.max_context_input.clone(), "max-context"),
+            (self.kv_pool_input.clone(), "kv-pool"),
             (self.prefill_input.clone(), "prefill"),
             (self.expert_cache_input.clone(), "expert-cache"),
             (self.resident_budget_input.clone(), "resident-budget-gib"),
@@ -1987,6 +1617,7 @@ impl ConfigStudio {
         let error_for = |key: &str| validation.error_for(key).map(issue_text_by_key);
         let auto = auto_label();
         let off = off_label();
+        let kv_pool_default = rust_i18n::t!("config_studio.kv_pool_default_option").into_owned();
 
         let base_section = div()
             .flex()
@@ -2091,6 +1722,26 @@ impl ConfigStudio {
                         self.max_context_input.clone(),
                         changed.contains("max-context"),
                         error_for("max-context"),
+                    ))
+                    .child(Self::field_box(
+                        rust_i18n::t!("config_studio.kv_pool_label").into_owned(),
+                        self.kv_pool_input.clone(),
+                        changed.contains("kv-pool"),
+                        error_for("kv-pool"),
+                    ))
+                    .child(self.render_string_dropdown(
+                        "cs-dd-kvpool",
+                        rust_i18n::t!("config_studio.kv_pool_preset_label").into_owned(),
+                        StudioDropdown::KvPool,
+                        self.selected_string_field("kv-pool"),
+                        &[
+                            ("", kv_pool_default.as_str()),
+                            ("full", "full"),
+                            ("32k", "32k"),
+                            ("300000", "300000"),
+                        ],
+                        "kv-pool",
+                        cx,
                     ))
                     .child(Self::field_box(
                         rust_i18n::t!("config_studio.prefill_label").into_owned(),
@@ -2298,6 +1949,9 @@ impl ConfigStudio {
         if let Some(file) = self.selected_file_mut() {
             set_field_value(&mut file.draft, key, &value);
             file.refresh_derived(None);
+        }
+        if key == "kv-pool" {
+            Self::set_text_if_differs(&self.kv_pool_input, &value, cx);
         }
         cx.notify();
     }
@@ -3107,6 +2761,15 @@ fn issue_text_by_key(key: &str) -> String {
         "config_studio.err_resident_budget" => {
             rust_i18n::t!("config_studio.err_resident_budget").into_owned()
         }
+        "config_studio.err_kv_pool_false" => {
+            rust_i18n::t!("config_studio.err_kv_pool_false").into_owned()
+        }
+        "config_studio.err_kv_pool_invalid" => {
+            rust_i18n::t!("config_studio.err_kv_pool_invalid").into_owned()
+        }
+        "config_studio.warn_kv_pool_full_context" => {
+            rust_i18n::t!("config_studio.warn_kv_pool_full_context").into_owned()
+        }
         "config_studio.warn_max_context" => {
             rust_i18n::t!("config_studio.warn_max_context").into_owned()
         }
@@ -3126,6 +2789,7 @@ fn field_label(field: &str) -> String {
         "drafter" => rust_i18n::t!("models.drafter_label").into_owned(),
         "vision" => rust_i18n::t!("models.vision_label").into_owned(),
         "max-context" => rust_i18n::t!("config_editor.max_ctx_label").into_owned(),
+        "kv-pool" => rust_i18n::t!("config_studio.kv_pool_label").into_owned(),
         "prefill" => rust_i18n::t!("config_studio.prefill_label").into_owned(),
         "expert-cache" => rust_i18n::t!("config_editor.expert_cache_label").into_owned(),
         "resident-budget-gib" => rust_i18n::t!("config_studio.resident_budget_label").into_owned(),
@@ -3619,6 +3283,8 @@ impl Render for ConfigStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_models::MAX_ALIAS_LEN;
+    use crate::config_studio::validation::parse_loose_float;
 
     fn sample_config() -> EditableBasaltConfig {
         let mut cfg =
@@ -4098,5 +3764,122 @@ mod tests {
         assert_eq!(cfg.mmap_experts, None);
         set_field_value(&mut cfg, "temperature", " 0.7 ");
         assert_eq!(field_value(&cfg, "temperature"), "0.7");
+    }
+
+    #[test]
+    fn kv_pool_rejects_false_off_and_invalid_values() {
+        let mut cfg = sample_config();
+        for raw in ["false", "FALSE", "off", "Off"] {
+            cfg.kv_pool = raw.to_owned();
+            let validation = validate_studio_config(&cfg);
+            assert_eq!(
+                validation.error_for("kv-pool"),
+                Some("config_studio.err_kv_pool_false"),
+                "raw: {raw}"
+            );
+        }
+        for raw in ["0", "-5", "32g", "abc", "0k", "1.5M", "k"] {
+            cfg.kv_pool = raw.to_owned();
+            let validation = validate_studio_config(&cfg);
+            assert_eq!(
+                validation.error_for("kv-pool"),
+                Some("config_studio.err_kv_pool_invalid"),
+                "raw: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn kv_pool_accepts_on_true_full_and_token_counts() {
+        let mut cfg = sample_config();
+        for raw in [
+            "", "on", "ON", "true", "full", "FULL", "32k", "32K", "1M", "300000",
+        ] {
+            cfg.kv_pool = raw.to_owned();
+            let validation = validate_studio_config(&cfg);
+            assert!(
+                validation.is_clean(),
+                "raw: {raw}, errors: {:?}",
+                validation.errors
+            );
+        }
+    }
+
+    #[test]
+    fn kv_pool_full_with_large_context_warns() {
+        let mut cfg = sample_config();
+        cfg.kv_pool = "full".to_owned();
+        cfg.max_context = "32768".to_owned();
+        let validation = validate_studio_config(&cfg);
+        assert!(!validation.warnings.iter().any(|w| w.field == "kv-pool"));
+
+        cfg.max_context = "65536".to_owned();
+        let validation = validate_studio_config(&cfg);
+        assert!(validation.is_clean());
+        assert!(validation.warnings.iter().any(|w| {
+            w.field == "kv-pool" && w.message_key == "config_studio.warn_kv_pool_full_context"
+        }));
+
+        cfg.kv_pool = "on".to_owned();
+        assert!(
+            !validate_studio_config(&cfg)
+                .warnings
+                .iter()
+                .any(|w| w.field == "kv-pool")
+        );
+    }
+
+    #[test]
+    fn legacy_kv_pool_false_config_fails_validation_on_load() {
+        let raw = r#"{"version":2,"engine":{"kv-pool":false},"models":[{"model":"C:/Models/Dir/Model.basalt","alias":"qwen4"}]}"#;
+        let mut cfg = EditableBasaltConfig::from_json_str(raw).expect("parse");
+        cfg.temperature = "0.6".to_owned();
+        cfg.top_p = "0.95".to_owned();
+        cfg.min_p = "0.0".to_owned();
+        cfg.repetition_penalty = "1.0".to_owned();
+        assert_eq!(cfg.kv_pool, "false");
+        assert_eq!(
+            validate_studio_config(&cfg).error_for("kv-pool"),
+            Some("config_studio.err_kv_pool_false")
+        );
+    }
+
+    #[test]
+    fn kv_pool_field_reads_writes_and_diffs() {
+        let mut cfg = sample_config();
+        assert_eq!(field_value(&cfg, "kv-pool"), "");
+        set_field_value(&mut cfg, "kv-pool", " full ");
+        assert_eq!(field_value(&cfg, "kv-pool"), "full");
+        assert_eq!(cfg.kv_pool, "full");
+        let baseline = sample_config();
+        assert_eq!(
+            changed_field_keys(&baseline, &cfg),
+            vec!["kv-pool".to_owned()]
+        );
+        let rows = diff_rows(&baseline, &cfg);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].field, "kv-pool");
+        assert_eq!(rows[0].old, "");
+        assert_eq!(rows[0].new, "full");
+        set_field_value(&mut cfg, "kv-pool", "");
+        assert_eq!(field_value(&cfg, "kv-pool"), "");
+    }
+
+    #[test]
+    fn kv_pool_studio_values_map_to_basalt_json_types() {
+        let mut cfg = sample_config();
+        for (raw, expected) in [
+            ("on", serde_json::json!(true)),
+            ("true", serde_json::json!(true)),
+            ("full", serde_json::json!("full")),
+            ("32k", serde_json::json!("32k")),
+            ("1M", serde_json::json!("1M")),
+            ("300000", serde_json::json!(300_000)),
+        ] {
+            set_field_value(&mut cfg, "kv-pool", raw);
+            let saved: serde_json::Value =
+                serde_json::from_str(&cfg.to_pretty_json()).expect("valid json");
+            assert_eq!(saved["engine"]["kv-pool"], expected, "raw: {raw}");
+        }
     }
 }
