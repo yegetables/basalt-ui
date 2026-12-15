@@ -431,6 +431,7 @@ impl BasaltShell {
                                     shell.persist_settings();
                                     shell.python_env_probed_for = None;
                                     shell.python_env_auto_prepare = true;
+                                    shell.request_doctor_preflight(cx);
                                     shell.update_notice = Some(if installed.is_new_sibling_dir {
                                         format!(
                                             "{} {} ({}) → {}",
@@ -457,6 +458,13 @@ impl BasaltShell {
                                     ));
                                 }
                             }
+                            dirty = true;
+                        }
+
+                        if shell.poll_doctor_preflight(cx) {
+                            dirty = true;
+                        }
+                        if shell.auto_probe_doctor_preflight(cx) {
                             dirty = true;
                         }
 

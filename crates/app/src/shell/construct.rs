@@ -366,6 +366,12 @@ impl BasaltShell {
             notice: None,
             logs_notice: None,
             settings_notice: None,
+            doctor_checking: false,
+            doctor_state: None,
+            doctor_target: None,
+            pending_doctor_result: Arc::new(Mutex::new(None)),
+            doctor_generation: 0,
+            pending_engine_launch: None,
         };
 
         Self::spawn_ui_loop(cx);

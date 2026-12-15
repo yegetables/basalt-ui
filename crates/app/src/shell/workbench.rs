@@ -384,6 +384,7 @@ impl BasaltShell {
                     ),
             )
             .child(self.render_update_banner(cx))
+            .child(self.render_doctor_banner(cx).unwrap_or_else(|| div()))
             .child(if self.api_help_open {
                 self.render_api_help_card(cx).into_any_element()
             } else {
