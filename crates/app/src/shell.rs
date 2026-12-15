@@ -7,6 +7,7 @@ mod engine;
 mod event_loop;
 mod maintenance;
 mod models_page;
+mod models_row;
 mod preset_bar;
 mod presets;
 mod render;
