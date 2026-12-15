@@ -198,3 +198,70 @@ fn bilingual_docs_headings_in_sync() {
         mismatches.join("\n")
     );
 }
+
+/// Rust sources must stay within the line budget: new files at most 1,000 lines, and legacy
+/// oversized files may only shrink (lower their cap when they do).
+#[test]
+fn rust_source_files_are_line_ratcheted() {
+    const MAX_NEW_FILE_LINES: usize = 1_000;
+    const LEGACY_FILE_CAPS: &[(&str, usize)] = &[
+        ("crates/app/src/config_studio.rs", 4102),
+        ("crates/app/src/lifecycle.rs", 3701),
+        ("crates/app/src/monitor.rs", 3419),
+        ("crates/app/src/hub.rs", 2771),
+        ("crates/app/src/chat.rs", 2682),
+        ("crates/gateway/src/lib.rs", 1886),
+        ("crates/engines/src/toolchain.rs", 1621),
+        ("crates/ui/src/text_input.rs", 1406),
+        ("crates/app/src/config_editor.rs", 1017),
+        ("crates/engines/src/updater.rs", 1005),
+        ("crates/app/src/lib.rs", 992),
+    ];
+
+    let root = workspace_root();
+    let mut files = Vec::new();
+    walk_files(&root.join("crates"), &mut files);
+
+    let mut offenders = Vec::new();
+    let mut seen_legacy = Vec::new();
+    for path in files {
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path.as_path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let lines = read(&path).lines().count();
+        if let Some(&(_, cap)) = LEGACY_FILE_CAPS
+            .iter()
+            .find(|(file, _)| *file == rel.as_str())
+        {
+            seen_legacy.push(rel.clone());
+            if lines > cap {
+                offenders.push(format!("{rel}: {lines} lines exceeds legacy cap {cap}"));
+            } else if lines < cap {
+                offenders.push(format!(
+                    "{rel}: {lines} lines is below legacy cap {cap}; lower the cap to {lines}"
+                ));
+            }
+        } else if lines > MAX_NEW_FILE_LINES {
+            offenders.push(format!(
+                "{rel}: {lines} lines exceeds the {MAX_NEW_FILE_LINES}-line limit"
+            ));
+        }
+    }
+
+    for (file, _) in LEGACY_FILE_CAPS {
+        if !seen_legacy.iter().any(|rel| rel == file) {
+            offenders.push(format!("{file}: stale legacy cap entry"));
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "source file line-budget violations:\n{}",
+        offenders.join("\n")
+    );
+}
