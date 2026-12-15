@@ -16,4 +16,5 @@ mod render;
 mod settings_actions;
 mod settings_cards;
 mod settings_page;
+mod toolchain_ui;
 mod workbench;
