@@ -7,8 +7,8 @@ use basalt_engines::basalt::discover_basalt_build;
 use basalt_engines::basalt_config::sync_config_before_launch;
 use basalt_engines::contract::{EngineBuild, EngineId};
 use basalt_engines::python_env::{
-    PythonEnvReport, download_uv_binary, inspect_python_env, install_with_system_pip,
-    install_with_uv, resolve_uv,
+    DependencyManifest, PythonEnvReport, download_uv_binary, inspect_python_env,
+    install_with_system_pip, install_with_uv, resolve_uv,
 };
 use basalt_engines::raw_args::build_raw_launch;
 use basalt_platform::dialog::spawn_pick_uv_exe;
@@ -197,14 +197,12 @@ impl BasaltShell {
         });
     }
 
-    pub(crate) fn active_requirements_target(&self) -> Option<(PathBuf, PathBuf)> {
+    pub(crate) fn active_python_env_target(&self) -> Option<(PathBuf, DependencyManifest)> {
         match self.python_env_report.as_ref()? {
-            PythonEnvReport::MissingVenv {
-                root, requirements, ..
+            PythonEnvReport::MissingVenv { root, manifest, .. }
+            | PythonEnvReport::MissingPackages { root, manifest, .. } => {
+                Some((root.clone(), manifest.clone()))
             }
-            | PythonEnvReport::MissingPackages {
-                root, requirements, ..
-            } => Some((root.clone(), requirements.clone())),
             PythonEnvReport::NoRequirements | PythonEnvReport::Ready { .. } => None,
         }
     }
@@ -213,13 +211,13 @@ impl BasaltShell {
         if self.python_install_running {
             return;
         }
-        let Some((root, requirements)) = self.active_requirements_target() else {
+        let Some((root, manifest)) = self.active_python_env_target() else {
             return;
         };
         let bundled = basalt_platform::paths::bundled_uv_exe().ok();
         if let Some(uv) = resolve_uv(self.settings.uv_exe_path.as_deref(), bundled.as_deref()) {
             self.uv_download_confirm_open = false;
-            self.spawn_python_install_with_uv(uv.path, root, requirements, cx);
+            self.spawn_python_install_with_uv(uv.path, root, manifest, cx);
         } else {
             self.uv_download_confirm_open = true;
             cx.notify();
@@ -230,7 +228,7 @@ impl BasaltShell {
         &mut self,
         uv_exe: PathBuf,
         root: PathBuf,
-        requirements: PathBuf,
+        manifest: DependencyManifest,
         cx: &mut Context<Self>,
     ) {
         self.python_install_running = true;
@@ -240,7 +238,7 @@ impl BasaltShell {
         let sink = Arc::clone(&self.pending_python_install_result);
         basalt_platform::spawn_thread("basalt-pyenv-install", move || {
             let mut log_fn = |line: String| supervisor.append_log(line);
-            let res = install_with_uv(&uv_exe, &root, &requirements, mirror, &mut log_fn);
+            let res = install_with_uv(&uv_exe, &root, &manifest, mirror, &mut log_fn);
             *sink.lock() = Some(res);
         });
         cx.notify();
@@ -250,7 +248,7 @@ impl BasaltShell {
         if self.python_install_running {
             return;
         }
-        let Some((root, requirements)) = self.active_requirements_target() else {
+        let Some((root, manifest)) = self.active_python_env_target() else {
             self.uv_download_confirm_open = false;
             cx.notify();
             return;
@@ -271,7 +269,7 @@ impl BasaltShell {
             let mut log_fn = |line: String| supervisor.append_log(line);
             let res = download_uv_binary(&dest_uv, gh_mirror_prefix.as_deref(), &mut log_fn)
                 .and_then(|uv_path| {
-                    install_with_uv(&uv_path, &root, &requirements, mirror, &mut log_fn)
+                    install_with_uv(&uv_path, &root, &manifest, mirror, &mut log_fn)
                 });
             *sink.lock() = Some(res);
         });
@@ -282,7 +280,7 @@ impl BasaltShell {
         if self.python_install_running {
             return;
         }
-        let Some((root, requirements)) = self.active_requirements_target() else {
+        let Some((root, manifest)) = self.active_python_env_target() else {
             self.uv_download_confirm_open = false;
             cx.notify();
             return;
@@ -295,7 +293,7 @@ impl BasaltShell {
         let sink = Arc::clone(&self.pending_python_install_result);
         basalt_platform::spawn_thread("basalt-pip-install", move || {
             let mut log_fn = |line: String| supervisor.append_log(line);
-            let res = install_with_system_pip(&root, &requirements, mirror, &mut log_fn);
+            let res = install_with_system_pip(&root, &manifest, mirror, &mut log_fn);
             *sink.lock() = Some(res);
         });
         cx.notify();

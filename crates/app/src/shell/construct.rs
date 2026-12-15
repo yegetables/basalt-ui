@@ -314,6 +314,7 @@ impl BasaltShell {
             python_env_report: None,
             python_env_probing: false,
             python_env_probed_for: None,
+            python_env_auto_prepare: false,
             pending_python_env_report,
             python_install_running: false,
             pending_python_install_result,

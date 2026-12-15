@@ -29,7 +29,6 @@ use basalt_platform::tray::{
     TrayAction, TrayHandle, TrayLabels, apply_app_icon_to_main_windows, set_main_windows_visible,
     spawn_tray,
 };
-
 mod api_models;
 mod app_log;
 mod chat;
@@ -241,6 +240,7 @@ pub struct BasaltShell {
     python_env_report: Option<PythonEnvReport>,
     python_env_probing: bool,
     python_env_probed_for: Option<String>,
+    python_env_auto_prepare: bool,
     pending_python_env_report: Arc<Mutex<Option<PythonEnvReport>>>,
     python_install_running: bool,
     pending_python_install_result: Arc<Mutex<Option<Result<(), String>>>>,

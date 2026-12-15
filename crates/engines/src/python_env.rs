@@ -1,10 +1,12 @@
 //! Basalt Python virtual environment detection and dependency installer.
 //!
 //! Basalt's `bin/basalt.exe serve` automatically prefers `<basalt_root>/.venv` when present
-//! (see Basalt's `docs/platforms.md`). This module inspects `<basalt_root>/requirements.txt` and
-//! `.venv`, resolves `uv` in strict priority order (**user-configured > system PATH >
-//! `data/tools/uv.exe`**), and runs non-blocking streaming installs via `uv venv` + `uv pip`
-//! (with optional on-demand `uv.exe` download or system `python -m venv` + `pip` fallback).
+//! (see Basalt's `docs/platforms.md`). This module inspects the engine's dependency manifest
+//! (modern `pyproject.toml` + optional `uv.lock`, or legacy `requirements.txt`) and `.venv`,
+//! resolves `uv` in strict priority order (**user-configured > system PATH >
+//! `data/tools/uv.exe`**), and runs non-blocking streaming installs via `uv sync` or
+//! `uv venv` + `uv pip` (with optional on-demand `uv.exe` download or system
+//! `python -m venv` + `pip` fallback).
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -45,15 +47,45 @@ pub struct UvLocation {
     pub source: UvSource,
 }
 
-/// Result of inspecting a Basalt installation's `.venv` against its `requirements.txt`.
+/// Dependency manifest shipped with a Basalt engine release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DependencyManifest {
+    /// Legacy `requirements.txt` installed with `uv pip install -r`.
+    RequirementsTxt {
+        /// Path to `requirements.txt`.
+        path: PathBuf,
+    },
+    /// Modern PEP 621 `pyproject.toml` synced with `uv sync`, optionally pinned by `uv.lock`.
+    UvProject {
+        /// Path to `pyproject.toml`.
+        pyproject: PathBuf,
+        /// Path to `uv.lock` when the release ships a lockfile.
+        lock: Option<PathBuf>,
+    },
+}
+
+/// A resolved subprocess invocation for Python environment setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Executable to launch.
+    pub program: PathBuf,
+    /// Arguments passed to the executable.
+    pub args: Vec<String>,
+    /// Working directory for the process.
+    pub cwd: PathBuf,
+}
+
+/// Result of inspecting a Basalt installation's `.venv` against its dependency manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PythonEnvReport {
-    /// No `requirements.txt` found for the selected engine path.
+    /// No usable dependency manifest found for the selected engine path.
     NoRequirements,
-    /// `<basalt_root>/.venv` exists and contains every package declared in `requirements.txt`.
+    /// `<basalt_root>/.venv` exists and contains every declared package.
     Ready {
-        /// Basalt archive root directory containing `requirements.txt` and `.venv`.
+        /// Basalt archive root directory containing the manifest and `.venv`.
         root: PathBuf,
+        /// Dependency manifest that described the required packages.
+        manifest: DependencyManifest,
         /// Path to the `.venv` Python interpreter.
         venv_python: PathBuf,
     },
@@ -61,17 +93,17 @@ pub enum PythonEnvReport {
     MissingVenv {
         /// Basalt archive root directory.
         root: PathBuf,
-        /// Path to `requirements.txt`.
-        requirements: PathBuf,
-        /// Number of packages declared in `requirements.txt`.
+        /// Dependency manifest to install from.
+        manifest: DependencyManifest,
+        /// Number of packages declared in the manifest.
         package_count: usize,
     },
     /// `<basalt_root>/.venv` exists but one or more required packages are missing.
     MissingPackages {
         /// Basalt archive root directory.
         root: PathBuf,
-        /// Path to `requirements.txt`.
-        requirements: PathBuf,
+        /// Dependency manifest to install from.
+        manifest: DependencyManifest,
         /// Path to the `.venv` Python interpreter.
         venv_python: PathBuf,
         /// Distribution names missing from `.venv`.
@@ -79,7 +111,8 @@ pub enum PythonEnvReport {
     },
 }
 
-/// Resolves the Basalt archive root containing `requirements.txt` from a `basalt.exe` or folder path.
+/// Resolves the Basalt archive root containing a dependency manifest from a `basalt.exe`
+/// or folder path. `pyproject.toml` takes priority over legacy `requirements.txt`.
 #[must_use]
 pub fn resolve_basalt_root(exe_or_dir: &Path) -> Option<PathBuf> {
     let start = if exe_or_dir.is_dir() {
@@ -87,12 +120,28 @@ pub fn resolve_basalt_root(exe_or_dir: &Path) -> Option<PathBuf> {
     } else {
         exe_or_dir.parent()?
     };
-    if start.join("requirements.txt").is_file() {
-        return Some(start.to_path_buf());
+    for dir in [Some(start), start.parent()].into_iter().flatten() {
+        if dir.join("pyproject.toml").is_file() || dir.join("requirements.txt").is_file() {
+            return Some(dir.to_path_buf());
+        }
     }
-    let parent = start.parent()?;
-    if parent.join("requirements.txt").is_file() {
-        return Some(parent.to_path_buf());
+    None
+}
+
+/// Detects the dependency manifest under `root`, preferring `pyproject.toml`.
+#[must_use]
+pub fn detect_dependency_manifest(root: &Path) -> Option<DependencyManifest> {
+    let pyproject = root.join("pyproject.toml");
+    if pyproject.is_file() {
+        let lock = root.join("uv.lock");
+        return Some(DependencyManifest::UvProject {
+            pyproject,
+            lock: lock.is_file().then_some(lock),
+        });
+    }
+    let requirements = root.join("requirements.txt");
+    if requirements.is_file() {
+        return Some(DependencyManifest::RequirementsTxt { path: requirements });
     }
     None
 }
@@ -110,26 +159,164 @@ pub fn venv_python_path(basalt_root: &Path) -> PathBuf {
     }
 }
 
+/// Extracts the distribution name from a PEP 508 requirement specifier.
+#[must_use]
+pub fn dependency_package_name(specifier: &str) -> Option<String> {
+    let without_comment = specifier.split('#').next().unwrap_or("").trim();
+    if without_comment.is_empty() || without_comment.starts_with('-') {
+        return None;
+    }
+    let before_marker = without_comment.split(';').next().unwrap_or("").trim();
+    let pkg = before_marker
+        .split(['=', '>', '<', '~', '!', '[', '@', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    (!pkg.is_empty()).then(|| pkg.to_owned())
+}
+
 /// Parses package distribution names from a `requirements.txt` file body.
 #[must_use]
 pub fn parse_requirements_packages(content: &str) -> Vec<String> {
-    let mut packages = Vec::new();
+    content
+        .lines()
+        .filter_map(dependency_package_name)
+        .collect()
+}
+
+/// Extracts raw dependency specifiers from the `[project]` table's `dependencies = [...]`
+/// array in a `pyproject.toml` body. Supports multi-line arrays, comments, and both quote styles.
+#[must_use]
+pub fn parse_pyproject_dependencies(content: &str) -> Vec<String> {
+    let mut in_project = false;
+    let mut collecting = false;
+    let mut buffer = String::new();
     for raw_line in content.lines() {
-        let without_comment = raw_line.split('#').next().unwrap_or("").trim();
-        if without_comment.is_empty() || without_comment.starts_with('-') {
+        if collecting {
+            buffer.push_str(raw_line);
+            buffer.push('\n');
+            if let Some(deps) = parse_toml_string_array(&buffer) {
+                return deps;
+            }
             continue;
         }
-        let before_marker = without_comment.split(';').next().unwrap_or("").trim();
-        let pkg = before_marker
-            .split(['=', '>', '<', '~', '!', '['])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if !pkg.is_empty() {
-            packages.push(pkg.to_owned());
+        let line = raw_line.trim_start();
+        if line.starts_with('[') {
+            let header = line.split('#').next().unwrap_or("").trim();
+            in_project = header == "[project]";
+            continue;
+        }
+        if !in_project {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "dependencies" {
+            continue;
+        }
+        let trimmed = value.trim_start();
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        buffer.push_str(value);
+        buffer.push('\n');
+        collecting = true;
+        if let Some(deps) = parse_toml_string_array(&buffer) {
+            return deps;
         }
     }
-    packages
+    if collecting {
+        parse_toml_string_array(&buffer).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Parses a TOML string array; returns `None` while the closing bracket has not been seen yet.
+fn parse_toml_string_array(text: &str) -> Option<Vec<String>> {
+    let mut chars = text.chars().peekable();
+    loop {
+        match chars.peek().copied()? {
+            c if c.is_whitespace() => {
+                chars.next();
+            }
+            '#' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '[' => {
+                chars.next();
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let mut items = Vec::new();
+    loop {
+        match chars.peek().copied()? {
+            c if c.is_whitespace() || c == ',' => {
+                chars.next();
+            }
+            '#' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            ']' => {
+                chars.next();
+                return Some(items);
+            }
+            quote @ ('"' | '\'') => {
+                chars.next();
+                let mut item = String::new();
+                loop {
+                    match chars.next()? {
+                        '\\' => {
+                            let escaped = chars.next()?;
+                            match escaped {
+                                'n' => item.push('\n'),
+                                't' => item.push('\t'),
+                                'r' => item.push('\r'),
+                                other => item.push(other),
+                            }
+                        }
+                        c if c == quote => break,
+                        c => item.push(c),
+                    }
+                }
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    items.push(trimmed.to_owned());
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Returns the distribution names declared by a manifest, or `None` when it cannot be read.
+fn manifest_package_names(manifest: &DependencyManifest) -> Option<Vec<String>> {
+    match manifest {
+        DependencyManifest::RequirementsTxt { path } => {
+            let raw = std::fs::read_to_string(path).ok()?;
+            Some(parse_requirements_packages(&raw))
+        }
+        DependencyManifest::UvProject { pyproject, .. } => {
+            let raw = std::fs::read_to_string(pyproject).ok()?;
+            Some(
+                parse_pyproject_dependencies(&raw)
+                    .iter()
+                    .filter_map(|spec| dependency_package_name(spec))
+                    .collect(),
+            )
+        }
+    }
 }
 
 /// Resolves `uv` in strict priority order:
@@ -185,17 +372,18 @@ pub fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Inspects `<basalt_root>/.venv` against `<basalt_root>/requirements.txt`.
+/// Inspects `<basalt_root>/.venv` against the engine's dependency manifest.
 #[must_use]
 pub fn inspect_python_env(exe_or_dir: &Path) -> PythonEnvReport {
     let Some(root) = resolve_basalt_root(exe_or_dir) else {
         return PythonEnvReport::NoRequirements;
     };
-    let requirements = root.join("requirements.txt");
-    let Ok(raw) = std::fs::read_to_string(&requirements) else {
+    let Some(manifest) = detect_dependency_manifest(&root) else {
         return PythonEnvReport::NoRequirements;
     };
-    let packages = parse_requirements_packages(&raw);
+    let Some(packages) = manifest_package_names(&manifest) else {
+        return PythonEnvReport::NoRequirements;
+    };
     if packages.is_empty() {
         return PythonEnvReport::NoRequirements;
     }
@@ -204,18 +392,22 @@ pub fn inspect_python_env(exe_or_dir: &Path) -> PythonEnvReport {
     if !venv_python.is_file() {
         return PythonEnvReport::MissingVenv {
             root,
-            requirements,
+            manifest,
             package_count: packages.len(),
         };
     }
 
     let missing = check_missing_distributions(&venv_python, &packages);
     if missing.is_empty() {
-        PythonEnvReport::Ready { root, venv_python }
+        PythonEnvReport::Ready {
+            root,
+            manifest,
+            venv_python,
+        }
     } else {
         PythonEnvReport::MissingPackages {
             root,
-            requirements,
+            manifest,
             venv_python,
             missing,
         }
@@ -324,57 +516,142 @@ pub fn download_uv_binary(
     }
 }
 
-/// Creates `<root>/.venv` (Python 3.12+) if missing and installs `requirements.txt` using `uv`.
+/// Builds the ordered `uv` invocations needed to prepare the environment for `manifest`.
+#[must_use]
+pub fn build_uv_install_commands(
+    uv_exe: &Path,
+    root: &Path,
+    manifest: &DependencyManifest,
+    mirror: PypiMirror,
+    needs_venv: bool,
+) -> Vec<CommandSpec> {
+    match manifest {
+        DependencyManifest::RequirementsTxt { path } => {
+            let mut commands = Vec::new();
+            if needs_venv {
+                commands.push(CommandSpec {
+                    program: uv_exe.to_path_buf(),
+                    args: vec![
+                        "venv".to_owned(),
+                        "--python".to_owned(),
+                        "3.12".to_owned(),
+                        root.join(".venv").to_string_lossy().into_owned(),
+                    ],
+                    cwd: root.to_path_buf(),
+                });
+            }
+            let venv_python = venv_python_path(root);
+            commands.push(CommandSpec {
+                program: uv_exe.to_path_buf(),
+                args: vec![
+                    "pip".to_owned(),
+                    "install".to_owned(),
+                    "--python".to_owned(),
+                    venv_python.to_string_lossy().into_owned(),
+                    "-r".to_owned(),
+                    path.to_string_lossy().into_owned(),
+                    "--index-url".to_owned(),
+                    mirror.index_url().to_owned(),
+                ],
+                cwd: root.to_path_buf(),
+            });
+            commands
+        }
+        DependencyManifest::UvProject { lock, .. } => {
+            let mut args = vec![
+                "sync".to_owned(),
+                "--no-dev".to_owned(),
+                "--default-index".to_owned(),
+                mirror.index_url().to_owned(),
+                "--link-mode".to_owned(),
+                "copy".to_owned(),
+            ];
+            if lock.is_some() {
+                args.push("--frozen".to_owned());
+            }
+            vec![CommandSpec {
+                program: uv_exe.to_path_buf(),
+                args,
+                cwd: root.to_path_buf(),
+            }]
+        }
+    }
+}
+
+/// Builds the `pip install` argument list for `manifest` (after the venv Python executable).
+pub fn build_pip_install_args(
+    manifest: &DependencyManifest,
+    mirror: PypiMirror,
+) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = vec!["-m".to_owned(), "pip".to_owned(), "install".to_owned()];
+    match manifest {
+        DependencyManifest::RequirementsTxt { path } => {
+            args.push("-r".to_owned());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        DependencyManifest::UvProject { pyproject, .. } => {
+            let raw = std::fs::read_to_string(pyproject)
+                .map_err(|err| format!("failed to read {}: {err}", pyproject.display()))?;
+            let dependencies = parse_pyproject_dependencies(&raw);
+            if dependencies.is_empty() {
+                return Err(format!(
+                    "no [project] dependencies found in {}",
+                    pyproject.display()
+                ));
+            }
+            args.extend(dependencies);
+        }
+    }
+    args.push("-i".to_owned());
+    args.push(mirror.index_url().to_owned());
+    Ok(args)
+}
+
+/// Creates or syncs `<root>/.venv` and installs the manifest's dependencies using `uv`.
 pub fn install_with_uv(
     uv_exe: &Path,
     root: &Path,
-    requirements: &Path,
+    manifest: &DependencyManifest,
     mirror: PypiMirror,
     on_log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    let venv_dir = root.join(".venv");
-    let venv_python = venv_python_path(root);
-
-    if !venv_python.is_file() {
-        on_log(format!(
-            "[basalt-ui] creating .venv with uv ({})...",
-            uv_exe.display()
-        ));
-        let mut cmd = new_hidden_command(uv_exe);
-        cmd.arg("venv")
-            .arg("--python")
-            .arg("3.12")
-            .arg(&venv_dir)
-            .current_dir(root);
-        run_streaming_command(cmd, on_log)?;
+    let needs_venv = !venv_python_path(root).is_file();
+    match manifest {
+        DependencyManifest::RequirementsTxt { .. } => {
+            if needs_venv {
+                on_log(format!(
+                    "[basalt-ui] creating .venv with uv ({})...",
+                    uv_exe.display()
+                ));
+            }
+            on_log(format!(
+                "[basalt-ui] installing requirements via uv pip ({})...",
+                mirror.index_url()
+            ));
+        }
+        DependencyManifest::UvProject { .. } => {
+            on_log(format!(
+                "[basalt-ui] syncing Python environment via uv ({})...",
+                mirror.index_url()
+            ));
+        }
     }
-
-    on_log(format!(
-        "[basalt-ui] installing requirements via uv pip ({})...",
-        mirror.index_url()
-    ));
-    let mut cmd = new_hidden_command(uv_exe);
-    cmd.arg("pip")
-        .arg("install")
-        .arg("--python")
-        .arg(&venv_python)
-        .arg("-r")
-        .arg(requirements)
-        .arg("--index-url")
-        .arg(mirror.index_url())
-        .current_dir(root);
-    run_streaming_command(cmd, on_log)
+    for spec in build_uv_install_commands(uv_exe, root, manifest, mirror, needs_venv) {
+        run_command_spec(spec, on_log)?;
+    }
+    Ok(())
 }
 
 /// Fallback installer using a host Python 3.12+ (`py -3.12` / `python`) and `pip`.
 pub fn install_with_system_pip(
     root: &Path,
-    requirements: &Path,
+    manifest: &DependencyManifest,
     mirror: PypiMirror,
     on_log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let venv_dir = root.join(".venv");
     let venv_python = venv_python_path(root);
+    let pip_args = build_pip_install_args(manifest, mirror)?;
 
     if !venv_python.is_file() {
         let (py_prog, py_prefix_args) = detect_system_python_312().ok_or_else(|| {
@@ -393,15 +670,17 @@ pub fn install_with_system_pip(
     }
 
     on_log(format!(
-        "[basalt-ui] installing requirements via pip ({})...",
+        "[basalt-ui] installing dependencies via pip ({})...",
         mirror.index_url()
     ));
     let mut cmd = new_hidden_command(&venv_python);
-    cmd.args(["-m", "pip", "install", "-r"])
-        .arg(requirements)
-        .arg("-i")
-        .arg(mirror.index_url())
-        .current_dir(root);
+    cmd.args(&pip_args).current_dir(root);
+    run_streaming_command(cmd, on_log)
+}
+
+fn run_command_spec(spec: CommandSpec, on_log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let mut cmd = new_hidden_command(&spec.program);
+    cmd.args(&spec.args).current_dir(&spec.cwd);
     run_streaming_command(cmd, on_log)
 }
 
@@ -501,64 +780,6 @@ fn run_streaming_command(mut cmd: Command, on_log: &mut dyn FnMut(String)) -> Re
         Err(format!("command failed with exit code {:?}", status.code()))
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn parses_pinned_requirements_and_ignores_comments() {
-        let raw = "\
-# Server dependencies
-numpy==2.5.3
-jinja2>=3.1.6 ; python_version >= '3.12'
-regex==2026.9.10 # inline comment
--r other.txt
-pillow[webp]==12.3.0
-";
-        assert_eq!(
-            parse_requirements_packages(raw),
-            vec!["numpy", "jinja2", "regex", "pillow"]
-        );
-    }
-
-    #[test]
-    fn resolves_basalt_root_from_bin_exe_and_top_dir() {
-        let dir = TempDir::new().expect("tempdir");
-        let bin_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        let exe = bin_dir.join("basalt.exe");
-        std::fs::write(&exe, b"stub").expect("write exe");
-        std::fs::write(dir.path().join("requirements.txt"), "regex==1.0\n").expect("write req");
-
-        assert_eq!(resolve_basalt_root(&exe).as_deref(), Some(dir.path()));
-        assert_eq!(resolve_basalt_root(dir.path()).as_deref(), Some(dir.path()));
-    }
-
-    #[test]
-    fn uv_priority_prefers_user_configured_over_path_and_bundled() {
-        let dir = TempDir::new().expect("tempdir");
-        let user_uv = dir.path().join("custom").join(UV_EXE_NAME);
-        let bundled_uv = dir.path().join("tools").join(UV_EXE_NAME);
-        std::fs::create_dir_all(user_uv.parent().expect("parent")).expect("mkdir user");
-        std::fs::create_dir_all(bundled_uv.parent().expect("parent")).expect("mkdir tools");
-        std::fs::write(&user_uv, b"stub").expect("write user uv");
-        std::fs::write(&bundled_uv, b"stub").expect("write bundled uv");
-
-        let resolved =
-            resolve_uv(Some(&user_uv.to_string_lossy()), Some(&bundled_uv)).expect("user uv");
-        assert_eq!(resolved.source, UvSource::UserConfigured);
-        assert_eq!(resolved.path, user_uv);
-
-        // Passing the containing directory also resolves `<dir>/uv.exe`.
-        let from_dir = resolve_uv(
-            Some(&user_uv.parent().expect("parent").to_string_lossy()),
-            Some(&bundled_uv),
-        )
-        .expect("dir uv");
-        assert_eq!(from_dir.source, UvSource::UserConfigured);
-        assert_eq!(from_dir.path, user_uv);
-    }
-}
+#[path = "python_env_tests.rs"]
+mod tests;

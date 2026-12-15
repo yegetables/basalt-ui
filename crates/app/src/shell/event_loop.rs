@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use basalt_engines::python_env::PythonEnvReport;
 use basalt_engines::supervisor::EngineStatus;
 use basalt_gateway::{GatewayHandle, UpstreamTarget};
 use basalt_platform::dialog::resolve_basalt_exe_in_dir;
@@ -262,6 +263,20 @@ impl BasaltShell {
                         if let Some(report) = env_report {
                             shell.python_env_report = Some(report);
                             shell.python_env_probing = false;
+                            if shell.python_env_auto_prepare {
+                                shell.python_env_auto_prepare = false;
+                                if matches!(
+                                    shell.python_env_report.as_ref(),
+                                    Some(
+                                        PythonEnvReport::MissingVenv { .. }
+                                            | PythonEnvReport::MissingPackages { .. }
+                                    )
+                                ) {
+                                    // One-shot auto-install: the flag is cleared before the
+                                    // background install starts so failures never loop.
+                                    shell.trigger_install_python_deps(cx);
+                                }
+                            }
                             dirty = true;
                         }
 
@@ -291,6 +306,7 @@ impl BasaltShell {
                             && !shell.python_install_running
                         {
                             shell.python_env_probed_for = active_exe_key;
+                            shell.python_env_auto_prepare = true;
                             shell.probe_python_env(cx);
                             dirty = true;
                         }
@@ -414,6 +430,7 @@ impl BasaltShell {
                                     shell.settings.basalt_exe_path = Some(exe_str);
                                     shell.persist_settings();
                                     shell.python_env_probed_for = None;
+                                    shell.python_env_auto_prepare = true;
                                     shell.update_notice = Some(if installed.is_new_sibling_dir {
                                         format!(
                                             "{} {} ({}) → {}",
