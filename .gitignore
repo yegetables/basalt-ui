@@ -41,3 +41,4 @@ desktop.ini
 .vscode/
 .idea/
 .codegraph/
+dist/live/basalt-ui.old.*
