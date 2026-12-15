@@ -93,17 +93,23 @@ pub fn acquire() -> SingleInstance {
 /// Same as [`acquire`] but with an explicit mutex name, which tests use to avoid colliding with
 /// the real application instance.
 pub fn acquire_with_name(mutex_name: &str) -> SingleInstance {
+    acquire_with_name_inner(mutex_name, true)
+}
+
+/// Shared acquisition path; `signal_existing` is disabled in unit tests so they never
+/// activate a real running app window as a side effect.
+fn acquire_with_name_inner(mutex_name: &str, signal_existing: bool) -> SingleInstance {
     if std::env::var(ALLOW_MULTI_ENV).as_deref() == Ok("1") {
         log::debug!("{ALLOW_MULTI_ENV} is set; skipping the single-instance check");
         return SingleInstance::Unavailable;
     }
     #[cfg(windows)]
     {
-        win_impl::acquire_win(mutex_name)
+        win_impl::acquire_win(mutex_name, signal_existing)
     }
     #[cfg(not(windows))]
     {
-        let _ = mutex_name;
+        let _ = (mutex_name, signal_existing);
         SingleInstance::Running(SingleInstanceGuard)
     }
 }
@@ -121,7 +127,7 @@ mod win_impl {
     const ACTIVATE_ATTEMPTS: usize = 10;
     const ACTIVATE_RETRY_DELAY_MS: u64 = 100;
 
-    pub(super) fn acquire_win(mutex_name: &str) -> SingleInstance {
+    pub(super) fn acquire_win(mutex_name: &str, signal_existing: bool) -> SingleInstance {
         let name = to_wide(mutex_name);
         // SAFETY: `name` is a null-terminated UTF-16 buffer; default security attributes and no
         // initial ownership request.
@@ -141,7 +147,9 @@ mod win_impl {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(handle);
             }
-            signal_running_instance();
+            if signal_existing {
+                signal_running_instance();
+            }
             return SingleInstance::AlreadyRunning;
         }
         SingleInstance::Running(SingleInstanceGuard { handle })
@@ -189,7 +197,7 @@ mod win_impl {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::{SingleInstance, acquire_with_name, show_window_message};
+    use super::{SingleInstance, acquire_with_name_inner, show_window_message};
 
     /// Unique mutex name per test so parallel `cargo test` threads never collide.
     fn unique_name(tag: &str) -> String {
@@ -204,14 +212,14 @@ mod tests {
     #[test]
     fn first_acquisition_holds_and_second_reports_already_running() {
         let name = unique_name("basic");
-        let guard = match acquire_with_name(&name) {
+        let guard = match acquire_with_name_inner(&name, false) {
             SingleInstance::Running(guard) => guard,
             other => panic!("expected Running, got {other:?}"),
         };
         // While the guard's handle is still open, a second acquisition in the same session must
         // observe the existing mutex via `ERROR_ALREADY_EXISTS`.
         assert!(matches!(
-            acquire_with_name(&name),
+            acquire_with_name_inner(&name, false),
             SingleInstance::AlreadyRunning
         ));
         drop(guard);
@@ -220,19 +228,19 @@ mod tests {
     #[test]
     fn dropping_the_guard_frees_the_mutex_again() {
         let name = unique_name("drop");
-        let guard = match acquire_with_name(&name) {
+        let guard = match acquire_with_name_inner(&name, false) {
             SingleInstance::Running(guard) => guard,
             other => panic!("expected Running, got {other:?}"),
         };
         // Still held: a second attempt sees the existing instance.
         assert!(matches!(
-            acquire_with_name(&name),
+            acquire_with_name_inner(&name, false),
             SingleInstance::AlreadyRunning
         ));
         drop(guard);
         // After the drop the mutex can be acquired again in the same process.
         assert!(matches!(
-            acquire_with_name(&name),
+            acquire_with_name_inner(&name, false),
             SingleInstance::Running(_)
         ));
     }
