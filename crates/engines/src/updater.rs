@@ -14,15 +14,15 @@
 //!   `bin/` folder, and replaces program files safely.
 
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::release_manifest::{
+    archive_stem, basalt_install_root, manifest_urls_from_assets, prepare_manifest_asset,
+    sha256_file_hex, target_asset_suffix, validate_asset_file,
+};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-
-use crate::python_env::resolve_basalt_root;
 
 /// Upstream GitHub repository hosting official Basalt releases.
 pub const BASALT_REPO: &str = "jesdga95/basalt";
@@ -78,6 +78,10 @@ pub struct BasaltReleaseInfo {
     pub asset_size: u64,
     /// Optional lowercase hex SHA-256 digest published by GitHub.
     pub asset_sha256: Option<String>,
+    /// Download URL for the signed `release.json` manifest, when the release publishes one.
+    pub manifest_url: Option<String>,
+    /// Download URL for the `release.json.minisig` signature, when the release publishes one.
+    pub manifest_signature_url: Option<String>,
     /// Transport used to fetch this release metadata.
     pub transport: ReleaseTransport,
 }
@@ -156,6 +160,12 @@ pub struct InstalledBasalt {
     pub is_new_sibling_dir: bool,
     /// Explicit fallback note if `gh` CLI or primary mirror fell back to another channel.
     pub fallback_reason: Option<String>,
+    /// `true` when the signed release manifest and archive digest were verified.
+    pub manifest_verified: bool,
+    /// Lowest NVIDIA driver major version from the verified manifest, if present.
+    pub min_driver: Option<u32>,
+    /// CUDA toolkit version of the installed archive from the verified manifest, if present.
+    pub cuda_version: Option<String>,
 }
 
 /// Extracts a `(major, minor, patch)` tuple from strings like `"v0.7.3"`, `"Basalt 0.7.3"`,
@@ -186,28 +196,6 @@ pub fn parse_semver_triplet(raw: &str) -> Option<(u32, u32, u32)> {
         }
     }
     None
-}
-
-/// Resolves the root installation directory of a Basalt executable (e.g.
-/// `D:\tools\Basalt\basalt-v0.7.3-windows-x64\bin\basalt.exe` ->
-/// `D:\tools\Basalt\basalt-v0.7.3-windows-x64`), even when `requirements.txt` is absent.
-fn basalt_install_root(exe: &Path) -> Option<PathBuf> {
-    if let Some(root) = resolve_basalt_root(exe) {
-        return Some(root);
-    }
-    if exe.is_dir() {
-        return Some(exe.to_path_buf());
-    }
-    let parent = exe.parent()?;
-    if parent
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-        && let Some(grand) = parent.parent()
-    {
-        return Some(grand.to_path_buf());
-    }
-    Some(parent.to_path_buf())
 }
 
 /// Infers the installed Basalt version string from an explicit `probed_version` or from
@@ -354,6 +342,21 @@ pub fn download_and_install_release(
     fs::create_dir_all(&staging_dir)
         .map_err(|e| format!("failed to create staging directory: {e}"))?;
 
+    let verified_manifest = prepare_manifest_asset(
+        &release.tag_name,
+        &release.asset_name,
+        release.manifest_url.as_deref(),
+        release.manifest_signature_url.as_deref(),
+        &staging_dir,
+        &on_stage,
+        &|url, dest| {
+            download_asset_with_mirror_fallback(url, options.mirror_prefix.as_deref(), dest)
+        },
+    )
+    .inspect_err(|_| {
+        let _ = fs::remove_dir_all(&staging_dir);
+    })?;
+
     let archive_path = staging_dir.join(&release.asset_name);
 
     on_stage("downloading");
@@ -394,13 +397,20 @@ pub fn download_and_install_release(
 
     if let Some(expected_sha) = release.asset_sha256.as_deref() {
         on_stage("verifying");
-        let actual = sha256_file(&archive_path)?;
+        let actual = sha256_file_hex(&archive_path)?;
         if !actual.eq_ignore_ascii_case(expected_sha) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(format!(
                 "SHA-256 mismatch for {}: expected {expected_sha}, got {actual}",
                 release.asset_name
             ));
+        }
+    }
+    if let Some((asset, _)) = &verified_manifest {
+        on_stage("verifying");
+        if let Err(err) = validate_asset_file(asset, &archive_path) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err.to_string());
         }
     }
 
@@ -449,6 +459,11 @@ pub fn download_and_install_release(
         )
     })?;
 
+    let (manifest_verified, min_driver, cuda_version) = match &verified_manifest {
+        Some((asset, min_driver)) => (true, Some(*min_driver), Some(asset.cuda_version.clone())),
+        None => (false, None, None),
+    };
+
     Ok(InstalledBasalt {
         tag_name: release.tag_name.clone(),
         install_dir,
@@ -456,6 +471,9 @@ pub fn download_and_install_release(
         transport,
         is_new_sibling_dir,
         fallback_reason,
+        manifest_verified,
+        min_driver,
+        cuda_version,
     })
 }
 
@@ -476,15 +494,6 @@ fn download_asset_with_mirror_fallback(
         }
     }
     Err(last_err)
-}
-
-fn target_asset_suffix() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "aarch64") => "windows-arm64.zip",
-        ("windows", _) => "windows-x64.zip",
-        ("linux", "aarch64") => "linux-arm64.tar.gz",
-        _ => "linux-x64.tar.gz",
-    }
 }
 
 fn fetch_latest_via_gh() -> Result<BasaltReleaseInfo, String> {
@@ -610,6 +619,7 @@ fn parse_release_json(
         .and_then(Value::as_str)
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(str::to_ascii_lowercase);
+    let (manifest_url, manifest_signature_url) = manifest_urls_from_assets(assets);
 
     Ok(BasaltReleaseInfo {
         tag_name,
@@ -620,6 +630,8 @@ fn parse_release_json(
         asset_url,
         asset_size,
         asset_sha256,
+        manifest_url,
+        manifest_signature_url,
         transport,
     })
 }
@@ -681,28 +693,6 @@ fn download_asset_via_http(url: &str, dest_file: &Path) -> Result<(), String> {
     })
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("failed to open archive: {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("failed to hash archive: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
-}
-
 fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
     let is_zip = archive
         .extension()
@@ -747,16 +737,6 @@ fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
         return Err(format!("archive extraction failed: {}", stderr.trim()));
     }
     Ok(())
-}
-
-fn archive_stem(asset_name: &str) -> String {
-    if let Some(s) = asset_name.strip_suffix(".tar.gz") {
-        s.to_owned()
-    } else if let Some(s) = asset_name.strip_suffix(".zip") {
-        s.to_owned()
-    } else {
-        asset_name.to_owned()
-    }
 }
 
 fn unwrap_single_top_dir(extract_dir: &Path) -> PathBuf {
@@ -1001,5 +981,25 @@ mod tests {
         assert_eq!(info.tag_name, "v0.7.4");
         assert_eq!(info.asset_sha256.as_deref(), Some("abcdef"));
         assert_eq!(info.transport, ReleaseTransport::GhCli);
+        assert!(info.manifest_url.is_none());
+        assert!(info.manifest_signature_url.is_none());
+        let with_manifest = serde_json::json!({
+            "tag_name": "v0.8.0",
+            "assets": [
+                {"name": "basalt-v0.8.0-windows-x64.zip", "browser_download_url": "https://example.invalid/zip"},
+                {"name": "release.json", "browser_download_url": "https://example.invalid/m"},
+                {"name": "release.json.minisig", "url": "https://example.invalid/s"}
+            ]
+        });
+        let info = parse_release_json(&with_manifest, ReleaseTransport::HttpApi, "windows-x64.zip")
+            .expect("parse release with manifest");
+        assert_eq!(
+            info.manifest_url.as_deref(),
+            Some("https://example.invalid/m")
+        );
+        assert_eq!(
+            info.manifest_signature_url.as_deref(),
+            Some("https://example.invalid/s")
+        );
     }
 }

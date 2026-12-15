@@ -7,6 +7,7 @@ pub mod contract;
 pub mod doctor;
 pub mod python_env;
 pub mod raw_args;
+pub mod release_manifest;
 pub mod supervisor;
 pub mod toolchain;
 pub mod updater;
