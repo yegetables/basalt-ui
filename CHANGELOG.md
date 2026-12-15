@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Config Studio page (sidebar between Models and Chat): model-scoped editing of `profile/configs/*.json` with a per-model file list, structured form plus raw JSON modes, live field validation and warnings, save-diff confirmation, external-change detection with reload/keep/diff actions, default-preset binding, effective-chain overview, and a rough VRAM fit estimate.
 - API models for the local OpenAI-compatible gateway: shared aliases keyed by model content hash (`profile/models.json` + `profile/api_models.json`), panel/workbench alias editing bidirectionally synced with config JSON (`models[0].alias`) and external edits, and per-alias single auto-load defaults.
 - On-demand model auto-loading for `/v1/chat/completions`: exact case-insensitive alias matching (unknown/missing aliases return 400 with available aliases), single-flight loading with a 180 s wait cap, explicit conflict errors instead of hot-switching while another model is loading/running, and `last_success` tracking only when a request is 2xx with positive prompt and completion tokens.
 - State-aware minimal `/v1/models`: raw Basalt pass-through while Ready, only auto-load-enabled aliases while Idle/Failed, and only the loading model while Starting; no custom `x_basalt` fields.

@@ -65,6 +65,7 @@ mod api_models;
 mod app_log;
 mod chat;
 mod config_editor;
+mod config_studio;
 mod hub;
 mod lifecycle;
 mod monitor;
@@ -78,6 +79,7 @@ use basalt_ui::text_input::TextInput;
 use basalt_ui::theme::{self, UiFont};
 use chat::ChatPane;
 use config_editor::{ConfigEditorPane, GpuChoice};
+use config_studio::{ConfigStudio, PresetBindingRequest, PresetSummary, StudioContext};
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, TitlebarOptions,
@@ -105,6 +107,8 @@ pub enum Page {
     Workbench,
     /// Local `.basalt` model inventory under `data/models/`.
     Models,
+    /// Model-scoped Basalt config file studio.
+    Config,
     /// Built-in quick chat test view (M3).
     Chat,
     /// Full monospace engine stdout/stderr stream.
@@ -114,9 +118,10 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Workbench,
         Self::Models,
+        Self::Config,
         Self::Chat,
         Self::Logs,
         Self::Settings,
@@ -126,6 +131,7 @@ impl Page {
         match self {
             Self::Workbench => "nav-workbench",
             Self::Models => "nav-models",
+            Self::Config => "nav-config",
             Self::Chat => "nav-chat",
             Self::Logs => "nav-logs",
             Self::Settings => "nav-settings",
@@ -136,6 +142,7 @@ impl Page {
         match self {
             Self::Workbench => rust_i18n::t!("nav.workbench").into_owned(),
             Self::Models => rust_i18n::t!("nav.models").into_owned(),
+            Self::Config => rust_i18n::t!("nav.config").into_owned(),
             Self::Chat => rust_i18n::t!("nav.chat").into_owned(),
             Self::Logs => rust_i18n::t!("nav.logs").into_owned(),
             Self::Settings => rust_i18n::t!("nav.settings").into_owned(),
@@ -201,6 +208,8 @@ pub struct BasaltShell {
     pending_config_file: Arc<Mutex<Option<PathBuf>>>,
     config_editor: Entity<ConfigEditorPane>,
     config_editor_alias_events: Arc<Mutex<Vec<ConfigAliasChange>>>,
+    config_studio: Entity<ConfigStudio>,
+    preset_binding_requests: Arc<Mutex<Vec<PresetBindingRequest>>>,
     api_runtime: ApiRuntime,
     api_alias_input: Entity<TextInput>,
     api_alias_edit: Option<ApiAliasEditTarget>,
@@ -434,6 +443,15 @@ impl BasaltShell {
             Arc::new(Mutex::new(Vec::new()));
         let config_editor =
             cx.new(|cx| ConfigEditorPane::new(Arc::clone(&config_editor_alias_events), cx));
+        let preset_binding_requests: Arc<Mutex<Vec<PresetBindingRequest>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let config_studio = cx.new(|cx| {
+            ConfigStudio::new(
+                Arc::clone(&config_editor_alias_events),
+                Arc::clone(&preset_binding_requests),
+                cx,
+            )
+        });
         let api_alias_input = cx.new(|cx| {
             TextInput::new(
                 "input-api-alias",
@@ -511,6 +529,8 @@ impl BasaltShell {
             pending_config_file,
             config_editor,
             config_editor_alias_events,
+            config_studio,
+            preset_binding_requests,
             api_runtime,
             api_alias_input,
             api_alias_edit: None,
@@ -642,12 +662,34 @@ impl BasaltShell {
                             );
                             dirty = true;
                         }
+                        let binding_requests =
+                            std::mem::take(&mut *shell.preset_binding_requests.lock());
+                        for request in binding_requests {
+                            let as_str = request.config_path.to_string_lossy().into_owned();
+                            let _ = shell.presets.set_preset_config_path(
+                                &request.model_path,
+                                &request.preset_name,
+                                Some(&as_str),
+                            );
+                            shell.persist_presets();
+                            if shell
+                                .selected_model
+                                .as_deref()
+                                .is_some_and(|m| m == request.model_path.as_path())
+                            {
+                                shell.active_config_path = shell.effective_config_path();
+                            }
+                            dirty = true;
+                        }
                         let runtime_alias_events = shell.api_runtime.take_alias_events();
                         for event in runtime_alias_events {
                             let path = event.config_path;
                             let alias = event.alias;
                             shell.config_editor.update(cx, |editor, cx| {
                                 editor.sync_external_alias(&path, &alias, cx);
+                            });
+                            shell.config_studio.update(cx, |studio, cx| {
+                                studio.sync_external_alias(&path, &alias, cx);
                             });
                         }
                         let api_gen = shell.api_runtime.generation();
@@ -1133,7 +1175,21 @@ impl BasaltShell {
                         if !gpus.is_empty() {
                             shell
                                 .config_editor
-                                .update(cx, |editor, cx| editor.set_gpus(gpus, cx));
+                                .update(cx, |editor, cx| editor.set_gpus(gpus.clone(), cx));
+                            shell
+                                .config_studio
+                                .update(cx, |studio, cx| studio.set_gpus(gpus, cx));
+                        }
+                        if shell
+                            .config_studio
+                            .update(cx, |studio, _| studio.take_back_request())
+                        {
+                            shell.page = Page::Models;
+                            dirty = true;
+                        }
+                        if shell.page == Page::Config {
+                            shell.sync_config_studio_context(cx);
+                            shell.config_studio.update(cx, ConfigStudio::tick);
                         }
                         if dirty {
                             cx.notify();
@@ -2232,6 +2288,81 @@ impl BasaltShell {
         });
 
         self.notice = Some(rust_i18n::t!("models.selected_notice").into_owned());
+        self.sync_config_studio_context(cx);
+        cx.notify();
+    }
+
+    /// Pushes a read-only snapshot of model/preset/hardware facts into the Config Studio
+    /// so it can render its scope, chain card, and VRAM estimate without reaching back
+    /// into the shell.
+    fn sync_config_studio_context(&mut self, cx: &mut Context<Self>) {
+        let library = self.library_model_entries();
+        let model = self
+            .selected_model
+            .clone()
+            .or_else(|| library.first().map(|m| m.path.clone()));
+        let (model_name, model_size_bytes) = model.as_deref().map_or_else(
+            || (String::new(), 0u64),
+            |path| {
+                library.iter().find(|m| m.path == path).map_or_else(
+                    || {
+                        (
+                            path.file_name()
+                                .map_or_default(|n| n.to_string_lossy().into_owned()),
+                            0u64,
+                        )
+                    },
+                    |m| (m.name.clone(), m.size_bytes),
+                )
+            },
+        );
+        let presets = model.as_deref().map(|model| {
+            let list = self.presets.presets_for_model(model);
+            let default = self.presets.default_preset(model);
+            PresetSummary {
+                count: list.len(),
+                names: list.iter().map(|p| p.name.clone()).collect(),
+                default_name: default.map(|p| p.name.clone()),
+                default_config_path: default
+                    .and_then(|p| p.config_path.as_deref().map(PathBuf::from)),
+            }
+        });
+        let hardware = self.telemetry.lock().clone();
+        let hw = &hardware.hardware;
+        let context = StudioContext {
+            page_active: self.page == Page::Config,
+            model_path: model,
+            model_name,
+            model_size_bytes,
+            presets: presets.unwrap_or_default(),
+            effective_config_path: self.effective_config_path(),
+            configs_dir: basalt_platform::paths::configs_dir().ok(),
+            free_vram_mib: hw.gpus.first().map_or(0, |g| g.free_vram_mib),
+            available_ram_mib: hw.available_ram_mib,
+        };
+        self.config_studio.update(cx, |studio, cx| {
+            studio.set_context(context, cx);
+        });
+    }
+
+    /// Opens the Config Studio, optionally scoping it to `model_path` and starting the
+    /// new-config modal. Reserved for future entry points from the Models page.
+    #[allow(dead_code)]
+    pub(crate) fn open_config_studio(
+        &mut self,
+        model_path: Option<PathBuf>,
+        new_config: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = model_path {
+            self.select_model_path(path, cx);
+        }
+        self.page = Page::Config;
+        self.sync_config_studio_context(cx);
+        if new_config {
+            self.config_studio
+                .update(cx, ConfigStudio::begin_new_config);
+        }
         cx.notify();
     }
 
@@ -3197,6 +3328,9 @@ impl BasaltShell {
                 move |this, _event, _window, cx| {
                     this.page = page;
                     this.notice = None;
+                    if page == Page::Config {
+                        this.sync_config_studio_context(cx);
+                    }
                     cx.notify();
                 },
             ))
@@ -7230,6 +7364,7 @@ impl Render for BasaltShell {
         let content = match self.page {
             Page::Workbench => self.render_workbench(cx).into_any_element(),
             Page::Models => self.render_models(cx).into_any_element(),
+            Page::Config => self.config_studio.clone().into_any_element(),
             Page::Chat => self.chat_pane.clone().into_any_element(),
             Page::Logs => monitor::render_monitor_page(self, cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
