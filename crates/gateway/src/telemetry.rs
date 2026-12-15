@@ -229,6 +229,14 @@ impl TelemetryStore {
         self.in_flight.read().clone()
     }
 
+    /// Returns `true` while at least one `/v1/chat/completions` request is still in flight.
+    pub(crate) fn has_in_flight_chat_requests(&self) -> bool {
+        self.in_flight
+            .read()
+            .iter()
+            .any(|req| req.path == "/v1/chat/completions")
+    }
+
     /// Stores a finalized request record in memory and appends it to the JSONL log if configured.
     pub(crate) fn push(&self, record: GatewayRequestRecord) {
         let log_path = self.log_path.read().clone();
@@ -757,5 +765,45 @@ mod tests {
         assert_eq!(report.summary.success_requests, 1);
         assert!((report.summary.cache_hit_pct().unwrap_or(0.0) - 80.0).abs() < 0.01);
         assert_eq!(report.requests.len(), 1);
+    }
+
+    #[test]
+    fn has_in_flight_chat_requests_tracks_chat_path_only() {
+        let store = TelemetryStore::default();
+        assert!(!store.has_in_flight_chat_requests());
+
+        let chat_id = store.alloc_id();
+        store.begin_in_flight(InFlightRequest {
+            id: chat_id,
+            started_unix_ms: now_unix_ms(),
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            remote_ip: None,
+            model: "qwen4".to_owned(),
+            stream: true,
+            est_output_tokens: 0,
+            first_token_unix_ms: None,
+        });
+        assert!(store.has_in_flight_chat_requests());
+
+        // A non-chat route in flight neither lights up nor clears the chat indicator.
+        let models_id = store.alloc_id();
+        store.begin_in_flight(InFlightRequest {
+            id: models_id,
+            started_unix_ms: now_unix_ms(),
+            method: "GET".to_owned(),
+            path: "/v1/models".to_owned(),
+            remote_ip: None,
+            model: String::new(),
+            stream: false,
+            est_output_tokens: 0,
+            first_token_unix_ms: None,
+        });
+        store.end_in_flight(chat_id);
+        assert!(!store.has_in_flight_chat_requests());
+        assert_eq!(store.snapshot_in_flight().len(), 1);
+
+        store.end_in_flight(models_id);
+        assert!(store.snapshot_in_flight().is_empty());
     }
 }

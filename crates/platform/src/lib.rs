@@ -1,11 +1,12 @@
 //! Platform integration helpers for Basalt UI: portable-first directory resolution (`profile/`
-//! and `data/` beside the executable), hardware probing, Windows Job Object process guards, and
-//! named background thread spawning.
+//! and `data/` beside the executable), hardware probing, Windows Job Object process guards,
+//! native taskbar progress indication, and named background thread spawning.
 
 pub mod dialog;
 pub mod hardware;
 pub mod job;
 pub mod net;
+pub mod taskbar;
 pub mod time;
 pub mod tray;
 
