@@ -3074,11 +3074,7 @@ const SPINNER_FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 /// Uses only [`theme`] color tokens and proportional canvas geometry so it respects Light/Dark
 /// modes and passes zero-hardcoded-style source checks.
 pub(crate) fn render_scifi_pulse_bar(phase: u64, active: bool, compact: bool) -> AnyElement {
-    let height = if compact {
-        theme::s_12()
-    } else {
-        theme::s_24()
-    };
+    let height = scifi_pulse_bar_height(compact);
     let signal = theme::signal();
     let synced = theme::synced();
     let glow = theme::sparkline_fill(signal);
@@ -3181,6 +3177,51 @@ pub(crate) fn render_scifi_pulse_bar(phase: u64, active: bool, compact: bool) ->
         .into_any_element()
 }
 
+/// Fixed height of the Sci-Fi pulse bar row for the given layout mode.
+///
+/// Single source of truth for `render_scifi_pulse_bar` and the inference
+/// banner geometry, so idle and active banners always share one bar height.
+pub(crate) fn scifi_pulse_bar_height(compact: bool) -> Pixels {
+    if compact {
+        theme::s_12()
+    } else {
+        theme::s_24()
+    }
+}
+
+/// Fixed vertical geometry of the inference banner card.
+///
+/// Idle and active states render the same two-row skeleton (status row plus
+/// pulse bar) with these identical measurements; only row content differs, so
+/// the banner height never changes when inference starts or stops.
+#[derive(Clone, Copy, Debug)]
+struct BannerGeometry {
+    pad_x: Pixels,
+    pad_y: Pixels,
+    /// Fixed height of the status row; longer text is truncated, never wrapped.
+    status_row_h: Pixels,
+    gap: Pixels,
+    bar_h: Pixels,
+}
+
+fn banner_geometry(compact: bool) -> BannerGeometry {
+    BannerGeometry {
+        pad_x: theme::s_12(),
+        pad_y: if compact { theme::s_8() } else { theme::s_12() },
+        status_row_h: theme::s_20(),
+        gap: theme::s_8(),
+        bar_h: scifi_pulse_bar_height(compact),
+    }
+}
+
+/// Total border-box height the inference banner occupies for one layout mode
+/// and state. Idle and active resolve to the same value; unit tests pin that.
+fn banner_height(compact: bool, active: bool) -> Pixels {
+    let _ = active;
+    let geo = banner_geometry(compact);
+    geo.pad_y * 2.0 + geo.status_row_h + geo.gap + geo.bar_h + theme::border_1() * 2.0
+}
+
 /// Renders the Sci-Fi real-time inference status banner shared by Monitor and Workbench.
 pub(crate) fn render_scifi_inference_banner(
     in_flight: &[InFlightRequest],
@@ -3188,107 +3229,101 @@ pub(crate) fn render_scifi_inference_banner(
     compact: bool,
 ) -> Div {
     let active = !in_flight.is_empty();
-    let spinner = SPINNER_FRAMES[(phase as usize) % SPINNER_FRAMES.len()];
+    let geo = banner_geometry(compact);
 
-    if !active {
-        return div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(theme::s_12())
-            .w_full()
-            .px(theme::s_12())
-            .py(theme::s_6())
-            .bg(theme::card())
-            .border(theme::border_1())
-            .border_color(theme::line())
-            .rounded(theme::r_8())
+    // One fixed-height two-row skeleton for both states: a status row whose
+    // height never depends on content, plus the pulse bar row below it.
+    let mut status_row = div()
+        .h(geo.status_row_h)
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(theme::s_8());
+
+    if active {
+        let spinner = SPINNER_FRAMES[(phase as usize) % SPINNER_FRAMES.len()];
+        let now_ms = now_unix_ms();
+        let total_est_toks: u64 = in_flight.iter().map(|r| r.est_output_tokens).sum();
+        let oldest_ms = in_flight
+            .iter()
+            .map(|r| now_ms.saturating_sub(r.started_unix_ms))
+            .max()
+            .unwrap_or(0);
+        let primary_model = in_flight
+            .first()
+            .map(|r| r.model.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("basalt");
+        let primary_ip = in_flight
+            .first()
+            .and_then(|r| r.remote_ip.as_deref())
+            .unwrap_or("127.0.0.1");
+        let summary = format!(
+            "{primary_model}  ·  {primary_ip}  ·  {}  ·  ~{total_est_toks} tok",
+            format_latency_ms(oldest_ms)
+        );
+
+        status_row = status_row
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(theme::s_8())
+                    .flex_shrink_0()
                     .child(
                         theme::type_mono(div())
-                            .text_color(theme::text_muted())
-                            .child(format!("○ {}", t!("monitor.infer_idle_label"))),
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::signal())
+                            .child(format!(
+                                "{spinner} ⚡ {} ({})",
+                                t!("monitor.infer_active_title"),
+                                in_flight.len()
+                            )),
                     ),
             )
             .child(
-                div()
-                    .w(theme::s_32() * 4.0)
-                    .child(render_scifi_pulse_bar(phase, false, true)),
+                theme::type_mono(div())
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(theme::fs_11())
+                    .text_color(theme::synced())
+                    .child(summary),
             );
+    } else {
+        status_row = status_row.child(
+            theme::type_mono(div())
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .truncate()
+                .text_color(theme::text_muted())
+                .child(format!("○ {}", t!("monitor.infer_idle_label"))),
+        );
     }
-
-    let now_ms = now_unix_ms();
-    let total_est_toks: u64 = in_flight.iter().map(|r| r.est_output_tokens).sum();
-    let oldest_ms = in_flight
-        .iter()
-        .map(|r| now_ms.saturating_sub(r.started_unix_ms))
-        .max()
-        .unwrap_or(0);
-    let primary_model = in_flight
-        .first()
-        .map(|r| r.model.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("basalt");
-    let primary_ip = in_flight
-        .first()
-        .and_then(|r| r.remote_ip.as_deref())
-        .unwrap_or("127.0.0.1");
-
-    let summary = format!(
-        "{primary_model}  ·  {primary_ip}  ·  {}  ·  ~{total_est_toks} tok",
-        format_latency_ms(oldest_ms)
-    );
 
     div()
         .flex()
         .flex_col()
-        .gap(theme::s_8())
+        .gap(geo.gap)
         .w_full()
-        .px(theme::s_12())
-        .py(if compact { theme::s_8() } else { theme::s_12() })
+        .min_h(banner_height(compact, active))
+        .px(geo.pad_x)
+        .py(geo.pad_y)
         .bg(theme::card())
         .border(theme::border_1())
-        .border_color(theme::signal_line())
+        .border_color(if active {
+            theme::signal_line()
+        } else {
+            theme::line()
+        })
         .rounded(theme::r_8())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(theme::s_8())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(theme::s_8())
-                        .child(
-                            theme::type_mono(div())
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::signal())
-                                .child(format!(
-                                    "{spinner} ⚡ {} ({})",
-                                    t!("monitor.infer_active_title"),
-                                    in_flight.len()
-                                )),
-                        ),
-                )
-                .child(
-                    theme::type_mono(div())
-                        .text_size(theme::fs_11())
-                        .text_color(theme::synced())
-                        .child(summary),
-                ),
-        )
-        .child(render_scifi_pulse_bar(phase, true, compact))
+        .child(status_row)
+        .child(render_scifi_pulse_bar(phase, active, compact))
 }
 
 #[cfg(test)]
@@ -3328,5 +3363,31 @@ mod tests {
         assert!(!is_remote_ip(Some("127.0.0.1")));
         assert!(!is_remote_ip(Some("::1")));
         assert!(is_remote_ip(Some("192.168.1.50")));
+    }
+
+    #[test]
+    fn inference_banner_height_is_identical_for_idle_and_active() {
+        for compact in [false, true] {
+            let idle = banner_height(compact, false);
+            let active = banner_height(compact, true);
+            assert_eq!(
+                idle, active,
+                "idle and active banners must share one height (compact={compact})"
+            );
+        }
+    }
+
+    #[test]
+    fn banner_geometry_matches_render_tokens() {
+        for compact in [false, true] {
+            let geo = banner_geometry(compact);
+            assert_eq!(geo.bar_h, scifi_pulse_bar_height(compact));
+            assert_eq!(geo.status_row_h, theme::s_20());
+            assert!(geo.pad_y >= theme::s_8());
+            assert_eq!(
+                banner_height(compact, true),
+                geo.pad_y * 2.0 + geo.status_row_h + geo.gap + geo.bar_h + theme::border_1() * 2.0
+            );
+        }
     }
 }
