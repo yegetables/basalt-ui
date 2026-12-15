@@ -13,8 +13,12 @@
 - `/v1/chat/completions` 按需自动加载：别名必须精确匹配（仅忽略大小写；未知/缺失返回 400 并列出可用别名），single-flight 加载且等待上限 180 秒；加载或运行其他模型时返回明确冲突错误而不热切换；仅当请求返回 2xx 且 prompt/completion token 均为正时更新最近成功时间。
 - 按状态最小化的 `/v1/models`：Ready 原样透传 Basalt 引擎响应，Idle/Failed 只列启用了自动加载默认的别名，Starting 只列正在加载的模型；不注入自定义 `x_basalt` 字段。
 - 空闲自动卸载 watchdog 默认 30 分钟（关闭 / 5 / 15 / 30 / 60），仅以完成的 `/v1/chat/completions` 为活动依据，有 in-flight 请求时绝不触发。
-- 设置页「API 模型」面板、工作台别名快捷编辑，以及“API 模型”说明面板（工作台顶部与设置页）：展示实时 `/v1/models` 输出、每个别名对应的模型文件、启动配置以及默认模型与实际运行模型的对比。
+- 模型页「API 模型」面板、工作台别名快捷编辑，以及“API 模型”说明面板（工作台顶部与模型页）：展示实时 `/v1/models` 输出、每个别名对应的模型文件、启动配置以及默认模型与实际运行模型的对比。
 - CLI 下载器（`hfd + aria2c`、`hf CLI`、ModelScope CLI）的外挂后台下载：生成的包装脚本在 UI 进程之外按源优先级回退执行，stdout/stderr 重定向到 `.basalt-download/download.log`，结束时原子写入 `.basalt-download/download.exit` 退出码标记；`profile/downloads.json` 记录进程身份（PID + 创建时间），重开的 UI 据此接管仍在运行的下载并自动校验关闭期间已完成的任务。单文件外挂任务失败后自动回退内置 HTTP 下载器：先清理残留的 `.aria2` 和未完成 CLI 产物（保留 `.part`），将任务的 downloader 持久化为 `BuiltinHttp`，随后在 UI 进程内继续下载；若 HTTP 回退期间桌面退出，重启后任务为 `Paused`，手动「继续」会从保留的 `.part` 发送 HTTP `Range` 续传，而不会重试 CLI。未完成的多文件任务暂停，暂停/取消仍终止整棵进程树。结构化 info/debug 日志覆盖启动归一化、外挂对账、回退清理、HTTP 续传和手动继续决策。
+
+### 变更
+
+- 「API 模型」面板从设置页移至模型页，且只收录持久化模型库中的模型：仅用户主动添加的模型（扫描结果点「添加」、导入或 Hub 下载）进入 hash 索引，未添加的扫描文件与配置引用不再进入；启动时清理 `profile/models.json` / `profile/api_models.json` 中模型库之外的条目，从模型库移除条目时同步清理其别名与自动加载默认（共享内容 hash 保留到最后一个路径被移除）。模型库行仅保留移除操作，模型选用统一在工作台完成。
 
 ### 修复
 

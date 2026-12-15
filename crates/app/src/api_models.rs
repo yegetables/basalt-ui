@@ -1,7 +1,8 @@
 //! Persistent model hash index, API alias store, and config JSON alias synchronization.
 //!
 //! Two small profile files back the auto-load feature:
-//! - `profile/models.json`: content SHA-256 index populated when models are downloaded or scanned.
+//! - `profile/models.json`: content SHA-256 index of models explicitly added to the model
+//!   library (imports, hub downloads, or scan results the user adds).
 //! - `profile/api_models.json`: per-model-hash aliases and the single auto-load default per alias.
 //!
 //! Aliases are shared labels: several model hashes may use the same alias, but
@@ -116,6 +117,14 @@ impl ModelIndex {
     /// Inserts or replaces an entry keyed by its normalized path.
     pub(crate) fn upsert(&mut self, entry: ModelIndexEntry) {
         self.models.insert(path_key(Path::new(&entry.path)), entry);
+    }
+
+    /// Drops every entry whose normalized path key is not in `keep`; returns whether
+    /// anything changed.
+    pub(crate) fn retain_paths(&mut self, keep: &BTreeSet<String>) -> bool {
+        let before = self.models.len();
+        self.models.retain(|key, _| keep.contains(key));
+        self.models.len() != before
     }
 }
 
@@ -362,6 +371,34 @@ impl ApiModelsStore {
             self.auto_load_defaults
                 .insert(alias.to_owned(), hash.to_owned());
         }
+    }
+
+    /// Keeps only entries and auto-load defaults whose hash is in `keep`
+    /// (case-insensitive); returns whether anything changed.
+    pub(crate) fn retain_hashes(&mut self, keep: &BTreeSet<String>) -> bool {
+        let kept = |hash: &str| {
+            keep.iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(hash))
+        };
+        let before = (self.models.len(), self.auto_load_defaults.len());
+        self.models.retain(|hash, _| kept(hash));
+        self.auto_load_defaults.retain(|_, hash| kept(hash));
+        (self.models.len(), self.auto_load_defaults.len()) != before
+    }
+
+    /// Removes the entry for `hash` and every auto-load default bound to it
+    /// (case-insensitive); returns whether anything was removed.
+    pub(crate) fn remove_hash(&mut self, hash: &str) -> bool {
+        let entry_key = self
+            .models
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(hash))
+            .cloned();
+        let entry_removed = entry_key.is_some_and(|key| self.models.remove(&key).is_some());
+        let defaults_before = self.auto_load_defaults.len();
+        self.auto_load_defaults
+            .retain(|_, value| !value.eq_ignore_ascii_case(hash));
+        entry_removed || self.auto_load_defaults.len() != defaults_before
     }
 
     /// Resolves a request `model` string (case-insensitive alias match).
@@ -623,6 +660,57 @@ mod tests {
             store.auto_load_defaults.get("other").map(String::as_str),
             Some("hash-b")
         );
+    }
+
+    #[test]
+    fn retain_and_remove_helpers_compare_hashes_case_insensitively() {
+        let mut store = ApiModelsStore::default();
+        store.ensure_entry("HASH-A", Some("alias-a"), "model-a");
+        store.ensure_entry("hash-b", Some("alias-b"), "model-b");
+        store.set_default("alias-a", Some("HASH-A"));
+        store.set_default("alias-b", Some("hash-b"));
+
+        let mut keep = BTreeSet::new();
+        keep.insert("hash-a".to_owned());
+        assert!(store.retain_hashes(&keep));
+        assert!(store.models.contains_key("HASH-A"));
+        assert!(!store.models.contains_key("hash-b"));
+        assert!(store.is_default_for("alias-a", "HASH-A"));
+        assert!(!store.is_default_for("alias-b", "hash-b"));
+        assert!(!store.retain_hashes(&keep), "second prune is a no-op");
+
+        assert!(store.remove_hash("hash-A"));
+        assert!(!store.models.contains_key("HASH-A"));
+        assert!(!store.is_default_for("alias-a", "HASH-A"));
+        assert!(!store.remove_hash("hash-a"), "already gone");
+
+        let mut index = ModelIndex::default();
+        index.upsert(ModelIndexEntry {
+            path: "C:/models/a.basalt".to_owned(),
+            name: "a".to_owned(),
+            size: 10,
+            mtime_ms: 20,
+            sha256: "hash-a".to_owned(),
+            updated_unix_ms: 1,
+        });
+        index.upsert(ModelIndexEntry {
+            path: "C:/models/b.basalt".to_owned(),
+            name: "b".to_owned(),
+            size: 10,
+            mtime_ms: 20,
+            sha256: "hash-b".to_owned(),
+            updated_unix_ms: 1,
+        });
+        let mut keep_paths = BTreeSet::new();
+        keep_paths.insert(path_key(Path::new("C:/Models/a.basalt")));
+        assert!(index.retain_paths(&keep_paths));
+        assert_eq!(index.models.len(), 1);
+        assert!(
+            index
+                .entry_by_path(Path::new("c:/models/a.basalt"))
+                .is_some()
+        );
+        assert!(!index.retain_paths(&keep_paths), "second prune is a no-op");
     }
 
     #[test]

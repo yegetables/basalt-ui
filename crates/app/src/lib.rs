@@ -754,17 +754,9 @@ impl BasaltShell {
                             dirty = true;
                         }
 
-                        let (telemetry_gen, discovered_exe, scanned_model_paths) = {
+                        let (telemetry_gen, discovered_exe) = {
                             let guard = shell.telemetry.lock();
-                            (
-                                guard.generation,
-                                guard.discovered_exe.clone(),
-                                guard
-                                    .models
-                                    .iter()
-                                    .map(|m| m.path.clone())
-                                    .collect::<Vec<_>>(),
-                            )
+                            (guard.generation, guard.discovered_exe.clone())
                         };
                         let status = shell.supervisor.status();
                         let log_count = shell.supervisor.logs().len();
@@ -777,7 +769,6 @@ impl BasaltShell {
 
                         if telemetry_gen != shell.last_telemetry_gen {
                             shell.last_telemetry_gen = telemetry_gen;
-                            shell.api_runtime.enqueue_index(scanned_model_paths);
                             // Auto-fill discovered basalt.exe only when the user field is still empty.
                             if shell.exe_input.read(cx).text().trim().is_empty()
                                 && let Some(build) = discovered_exe
@@ -1681,8 +1672,11 @@ impl BasaltShell {
         let api_alias = manual_model_path
             .as_deref()
             .and_then(|path| self.api_runtime.alias_for_model_path(path));
+        // Launch only repairs indexing for models inside the persistent library; scanned-only
+        // selections and plain config references must not re-enter the API index.
         if api_alias.is_none()
             && let Some(path) = &manual_model_path
+            && self.is_in_library(path)
         {
             self.api_runtime.enqueue_index(vec![path.clone()]);
         }
@@ -2756,12 +2750,15 @@ impl BasaltShell {
         cx.notify();
     }
 
-    /// Drops a single entry from the persistent model library.
+    /// Drops a single entry from the persistent model library and prunes its API model
+    /// state so the gateway stops exposing it.
     fn remove_model_from_library(&mut self, target: &str, cx: &mut Context<Self>) {
         self.settings
             .library_models
             .retain(|entry| !entry.eq_ignore_ascii_case(target));
         self.persist_settings();
+        self.api_runtime
+            .remove_library_model(std::path::Path::new(target));
         cx.notify();
     }
 
@@ -2801,7 +2798,6 @@ impl BasaltShell {
         *self.hub_target_dir.lock() = hub_target;
 
         let telemetry = Arc::clone(&self.telemetry);
-        let api_runtime = self.api_runtime.clone();
         let explicit_exe = self.settings.basalt_exe_path.clone();
         let explicit_models_dir = self.settings.models_dir.clone();
         basalt_platform::spawn_thread("basalt-rescan", move || {
@@ -2814,7 +2810,6 @@ impl BasaltShell {
                 .as_deref()
                 .and_then(|dir| discover_basalt_build(dir, explicit_exe.as_deref()));
             let models = models_dir.as_deref().map_or_default(discover_local_models);
-            api_runtime.enqueue_index(models.iter().map(|m| m.path.clone()).collect());
             let mut guard = telemetry.lock();
             guard.discovered_exe = discovered_exe;
             guard.models = models;
@@ -4574,8 +4569,9 @@ impl BasaltShell {
 
         // --- Persistent "Added Model Library" card -----------------------------------------
         let library = self.library_model_entries();
-        let mut library_card =
-            Card::new().heading(rust_i18n::t!("models.library_title").into_owned());
+        let mut library_card = Card::new()
+            .heading(rust_i18n::t!("models.library_title").into_owned())
+            .description(rust_i18n::t!("models.library_desc").into_owned());
         if library.is_empty() {
             library_card = library_card.child(
                 theme::type_dense(div()).child(rust_i18n::t!("models.library_empty").into_owned()),
@@ -4603,9 +4599,7 @@ impl BasaltShell {
                     );
 
                 for (m_idx, model) in group_models.iter().enumerate() {
-                    let model_path = model.path.clone();
                     let path_str = model.path.to_string_lossy().into_owned();
-                    let is_selected = self.selected_model.as_deref() == Some(model.path.as_path());
                     let size_gib = model.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                     let meta = format!("{size_gib:.2} GiB  —  {}", model.path.display());
 
@@ -4625,27 +4619,6 @@ impl BasaltShell {
                         .flex_row()
                         .items_center()
                         .gap(theme::s_6())
-                        .child(
-                            Button::new(
-                                format!("btn-use-lib-{g_idx}-{m_idx}"),
-                                if is_selected {
-                                    rust_i18n::t!("models.selected_badge").into_owned()
-                                } else {
-                                    rust_i18n::t!("models.select_action").into_owned()
-                                },
-                            )
-                            .variant(if is_selected {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Standard
-                            })
-                            .size(ButtonSize::Small)
-                            .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
-                                    this.select_model_path(model_path.clone(), cx);
-                                },
-                            )),
-                        )
                         .child(
                             Button::new(
                                 format!("btn-rm-lib-{g_idx}-{m_idx}"),
@@ -4678,7 +4651,14 @@ impl BasaltShell {
             }
         }
 
-        root.child(library_card)
+        root = root.child(library_card);
+
+        // --- API models card (library-scoped) + optional help card --------------------------
+        root = root.child(self.render_api_models_card(cx));
+        if self.api_help_open {
+            root = root.child(self.render_api_help_card(cx).into_any_element());
+        }
+        root
     }
 
     fn export_logs_to_file(&self) {
@@ -5016,9 +4996,26 @@ impl BasaltShell {
             this.toggle_api_help(cx);
         }));
 
+        let source_banner =
+            rust_i18n::t!("api_models.source_banner").replace("{count}", &rows.len().to_string());
         let mut card = Card::new()
             .heading(rust_i18n::t!("api_models.settings_title").into_owned())
             .description(rust_i18n::t!("api_models.settings_desc").into_owned())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(theme::s_8())
+                    .bg(theme::wash())
+                    .border(theme::border_1())
+                    .border_color(theme::line())
+                    .rounded(theme::r_8())
+                    .child(
+                        theme::type_detail(div())
+                            .whitespace_normal()
+                            .child(source_banner),
+                    ),
+            )
             .child(setting_row(
                 rust_i18n::t!("api_models.unload_label").into_owned(),
                 unload_row,
@@ -6327,12 +6324,6 @@ impl BasaltShell {
             .child(mirrors_toolchain_card)
             .child(gateway_card)
             .child(apikey_card)
-            .child(self.render_api_models_card(cx))
-            .child(if self.api_help_open {
-                self.render_api_help_card(cx).into_any_element()
-            } else {
-                div().into_any_element()
-            })
             .child(python_card)
             .child(about_card)
     }
