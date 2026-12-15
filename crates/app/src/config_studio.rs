@@ -559,6 +559,9 @@ pub(crate) struct StudioLayout {
     pub list_width: f32,
     /// Whether the file list stacks above the editor instead of sitting beside it.
     pub stacked: bool,
+    /// Whether the form and the live JSON preview stack vertically instead of
+    /// sharing one row inside the editor card.
+    pub editor_stacked: bool,
     /// Bottom card arrangement.
     pub bottom: BottomLayout,
 }
@@ -581,18 +584,21 @@ pub(crate) fn studio_layout(width_px: f32) -> StudioLayout {
         StudioLayout {
             list_width: 220.0,
             stacked: true,
+            editor_stacked: true,
             bottom: BottomLayout::SingleColumn,
         }
     } else if width_px <= 1120.0 {
         StudioLayout {
             list_width: 248.0,
             stacked: false,
+            editor_stacked: false,
             bottom: BottomLayout::ChainFullRow,
         }
     } else {
         StudioLayout {
             list_width: 248.0,
             stacked: false,
+            editor_stacked: false,
             bottom: BottomLayout::ThreeAcross,
         }
     }
@@ -957,7 +963,9 @@ impl ConfigStudio {
             notice: None,
             alias_events,
             preset_binding_requests,
-            last_refresh: Instant::now().checked_sub(REFRESH_INTERVAL).unwrap(),
+            last_refresh: Instant::now()
+                .checked_sub(REFRESH_INTERVAL)
+                .unwrap_or_else(Instant::now),
             back_requested: false,
         }
     }
@@ -981,7 +989,9 @@ impl ConfigStudio {
             self.rescan_files(cx);
             self.sync_inputs_from_selected(cx);
         } else if self.context.page_active && !was_active {
-            self.last_refresh = Instant::now().checked_sub(REFRESH_INTERVAL).unwrap();
+            self.last_refresh = Instant::now()
+                .checked_sub(REFRESH_INTERVAL)
+                .unwrap_or_else(Instant::now);
         }
         cx.notify();
     }
@@ -1660,7 +1670,7 @@ impl ConfigStudio {
         clippy::too_many_lines,
         reason = "assembles the whole editor pane: header, form, JSON preview, status bar"
     )]
-    fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_editor(&mut self, layout: &StudioLayout, cx: &mut Context<Self>) -> gpui::Div {
         let Some(path) = self.selected.clone() else {
             return div().flex_1().min_w_0();
         };
@@ -1718,6 +1728,24 @@ impl ConfigStudio {
             .flex_wrap()
             .items_center()
             .gap(theme::s_6())
+            .when(self.mode == StudioMode::Form, |el| {
+                // The preview column disappears entirely once collapsed, so this
+                // header button is the only remaining affordance to expand it.
+                let toggle_label = if self.json_collapsed {
+                    rust_i18n::t!("config_studio.expand_json").into_owned()
+                } else {
+                    rust_i18n::t!("config_studio.collapse_json").into_owned()
+                };
+                el.child(
+                    Button::new("cs-btn-json-toggle-actions", toggle_label)
+                        .variant(ButtonVariant::Standard)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.json_collapsed = !this.json_collapsed;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new(
                     "cs-btn-diff",
@@ -1805,8 +1833,32 @@ impl ConfigStudio {
         }
         match self.mode {
             StudioMode::Form => {
-                card = card.child(self.render_form(cx));
-                card = card.child(self.render_json_preview(cx));
+                let form_col = div().flex_1().min_w_0().child(self.render_form(cx));
+                if self.json_collapsed {
+                    card = card.child(form_col);
+                } else {
+                    // The prototype shows the form and the live JSON preview side by
+                    // side; narrow viewports fall back to a vertical stack so neither
+                    // column gets squeezed.
+                    let preview_col = div().flex_1().min_w_0().child(self.render_json_preview(cx));
+                    let body = if layout.editor_stacked {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme::s_16())
+                            .w_full()
+                            .min_w_0()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(theme::s_16())
+                            .w_full()
+                            .min_w_0()
+                    };
+                    card = card.child(body.child(form_col).child(preview_col));
+                }
             }
             StudioMode::Json => card = card.child(self.render_json_mode(cx)),
         }
@@ -2193,7 +2245,7 @@ impl ConfigStudio {
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(px(160.0))
+            .min_w(theme::s_32() * 5.0)
             .gap(theme::s_4())
             .child(label_row)
             .child(input);
@@ -2270,7 +2322,7 @@ impl ConfigStudio {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .min_w(px(160.0))
+            .min_w(theme::s_32() * 5.0)
             .gap(theme::s_4())
             .child(
                 theme::type_detail(div())
@@ -2355,7 +2407,7 @@ impl ConfigStudio {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .min_w(px(140.0))
+            .min_w(theme::s_20() * 7.0)
             .gap(theme::s_4())
             .child(theme::type_detail(div()).child(label))
             .child(
@@ -2430,7 +2482,7 @@ impl ConfigStudio {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .min_w(px(160.0))
+            .min_w(theme::s_32() * 5.0)
             .gap(theme::s_4())
             .child(theme::type_detail(div()).child(label))
             .child(
@@ -2527,11 +2579,6 @@ impl ConfigStudio {
             preview = preview.child(row.child(line.clone()));
         }
 
-        let toggle_label = if self.json_collapsed {
-            rust_i18n::t!("config_studio.expand_json").into_owned()
-        } else {
-            rust_i18n::t!("config_studio.collapse_json").into_owned()
-        };
         div()
             .flex()
             .flex_col()
@@ -2548,16 +2595,21 @@ impl ConfigStudio {
                             .child(rust_i18n::t!("config_studio.json_preview_title").into_owned()),
                     )
                     .child(
-                        Button::new("cs-btn-json-toggle", toggle_label)
-                            .variant(ButtonVariant::Subtle)
-                            .size(ButtonSize::Small)
-                            .on_click(cx.listener(|this, _event, _window, cx| {
+                        Button::new(
+                            "cs-btn-json-toggle",
+                            rust_i18n::t!("config_studio.collapse_json").into_owned(),
+                        )
+                        .variant(ButtonVariant::Subtle)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
                                 this.json_collapsed = !this.json_collapsed;
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     ),
             )
-            .when(!self.json_collapsed, |el| el.child(preview))
+            .child(preview)
     }
 
     fn render_json_mode(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -2753,7 +2805,7 @@ impl ConfigStudio {
             .gap(theme::s_8())
             .child(
                 div()
-                    .w(px(96.0))
+                    .w(theme::s_32() * 3.0)
                     .flex_shrink_0()
                     .child(theme::type_detail(div()).child(label)),
             )
@@ -3166,7 +3218,7 @@ impl ConfigStudio {
                     .gap(theme::s_8())
                     .child(
                         div()
-                            .w(px(150.0))
+                            .w(theme::s_32() * 4.5 + theme::s_6())
                             .flex_shrink_0()
                             .child(theme::type_detail(div()).child(field_label(&row.field))),
                     )
@@ -3242,8 +3294,8 @@ impl ConfigStudio {
             .flex()
             .flex_col()
             .gap(theme::s_12())
-            .w(px(640.0))
-            .max_w(px(640.0))
+            .w(theme::s_32() * 20.0)
+            .max_w(theme::s_32() * 20.0)
             .p(theme::s_16())
             .bg(theme::card())
             .border(theme::border_1())
@@ -3419,8 +3471,8 @@ impl ConfigStudio {
             .flex()
             .flex_col()
             .gap(theme::s_12())
-            .w(px(560.0))
-            .max_w(px(560.0))
+            .w(theme::s_32() * 17.5)
+            .max_w(theme::s_32() * 17.5)
             .p(theme::s_16())
             .bg(theme::card())
             .border(theme::border_1())
@@ -3471,7 +3523,7 @@ impl Render for ConfigStudio {
         let entries = build_file_entries(&self.files, &self.context);
         let visible = filter_files_by_query(entries.iter(), &self.search_query);
         let list = self.render_file_list(&visible, &layout, cx);
-        let editor = self.render_editor(cx);
+        let editor = self.render_editor(&layout, cx);
         let work = if layout.stacked {
             div()
                 .flex()
@@ -3902,21 +3954,26 @@ mod tests {
     fn layout_breakpoints_match_spec() {
         let wide = studio_layout(1400.0);
         assert!(!wide.stacked);
+        assert!(!wide.editor_stacked);
         assert_eq!(wide.list_width, 248.0);
         assert_eq!(wide.bottom, BottomLayout::ThreeAcross);
 
         let medium = studio_layout(1000.0);
         assert!(!medium.stacked);
+        assert!(!medium.editor_stacked);
         assert_eq!(medium.list_width, 248.0);
         assert_eq!(medium.bottom, BottomLayout::ChainFullRow);
 
         let narrow = studio_layout(800.0);
         assert!(narrow.stacked);
+        assert!(narrow.editor_stacked);
         assert_eq!(narrow.list_width, 220.0);
         assert_eq!(narrow.bottom, BottomLayout::SingleColumn);
 
         assert!(studio_layout(900.0).stacked);
         assert!(!studio_layout(901.0).stacked);
+        assert!(studio_layout(900.0).editor_stacked);
+        assert!(!studio_layout(901.0).editor_stacked);
         assert_eq!(studio_layout(1120.0).bottom, BottomLayout::ChainFullRow);
         assert_eq!(studio_layout(1121.0).bottom, BottomLayout::ThreeAcross);
     }
