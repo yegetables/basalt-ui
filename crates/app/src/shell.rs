@@ -14,4 +14,5 @@ mod preset_bar;
 mod presets;
 mod render;
 mod settings_actions;
+mod toolchain_ui;
 mod workbench;
