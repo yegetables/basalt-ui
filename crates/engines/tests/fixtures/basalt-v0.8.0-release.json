@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "version": "0.8.0",
+  "tag": "v0.8.0",
+  "commit": "bb70ebecd4fa0a0413aceaa42922f36b3fe810b7",
+  "min_driver": 580,
+  "assets": [
+    {
+      "name": "basalt-v0.8.0-linux-arm64.tar.gz",
+      "platform": "linux-arm64",
+      "size": 93423347,
+      "sha256": "c6397456f127008ee101e6bbbccc48f1cf8dfe7c15a2bfc8912432e214801927",
+      "cuda_version": "13.0.2"
+    },
+    {
+      "name": "basalt-v0.8.0-linux-x64.tar.gz",
+      "platform": "linux-x64",
+      "size": 95759592,
+      "sha256": "f398fc998b1d54136c400684607c6e0ee2bb2c4169f179c700976c7da0da85bd",
+      "cuda_version": "13.0.2"
+    },
+    {
+      "name": "basalt-v0.8.0-windows-arm64.zip",
+      "platform": "windows-arm64",
+      "size": 90896089,
+      "sha256": "60f8a290701193002f7880507cdf10922acfe0191aee12b3f99f98322cda8e56",
+      "cuda_version": "13.5.0"
+    },
+    {
+      "name": "basalt-v0.8.0-windows-x64.zip",
+      "platform": "windows-x64",
+      "size": 91517185,
+      "sha256": "2fdcc6b2a0644152b075539fbabb11671398afb20a45163283024eed8b5a26bd",
+      "cuda_version": "13.0.2"
+    }
+  ]
+}

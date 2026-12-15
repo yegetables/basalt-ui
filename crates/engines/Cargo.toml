@@ -11,6 +11,7 @@ publish.workspace = true
 basalt-core.workspace = true
 basalt-platform.workspace = true
 log.workspace = true
+minisign-verify.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
