@@ -26,6 +26,7 @@ use gpui::{
 use rust_i18n::t;
 
 use crate::BasaltShell;
+pub(crate) mod engine;
 
 /// Maximum number of recent API requests rendered in the live Monitor table.
 pub(crate) const MONITOR_VISIBLE_REQUESTS: usize = 100;
@@ -223,6 +224,7 @@ pub(crate) struct MonitorState {
     pub(crate) model_only_filter: bool,
     pub(crate) detail_tab: MonitorDetailTab,
     pub(crate) log_filter: LogLevelFilter,
+    pub(crate) engine: engine::EngineMonitorState,
 }
 
 impl Default for MonitorState {
@@ -252,6 +254,7 @@ impl Default for MonitorState {
             model_only_filter: true,
             detail_tab: MonitorDetailTab::Requests,
             log_filter: LogLevelFilter::All,
+            engine: engine::EngineMonitorState::default(),
         }
     }
 }
@@ -507,7 +510,6 @@ pub(crate) fn render_monitor_page(shell: &BasaltShell, cx: &mut Context<BasaltSh
             buckets[idx].tps_samples += 1;
         }
     }
-
     let mut root = div()
         .flex()
         .flex_col()
@@ -540,7 +542,6 @@ pub(crate) fn render_monitor_page(shell: &BasaltShell, cx: &mut Context<BasaltSh
                 .child(theme::type_detail(div()).child(notice.to_owned())),
         );
     }
-
     // --- Zone 0: Sci-Fi Real-Time Inference Core Banner -------------------------------------
     let in_flight = shell
         .gateway
@@ -551,10 +552,9 @@ pub(crate) fn render_monitor_page(shell: &BasaltShell, cx: &mut Context<BasaltSh
         shell.anim_phase,
         false,
     ));
-
     // --- Zone 1: Basalt 3-column Hero (Decode | Prefill | Status & Hardware) ----------------
     root = root.child(render_basalt_hero(shell, &filtered));
-
+    root = root.child(engine::render_engine_metrics_card(shell, cx));
     // --- Zone 2: Basalt Tabbed Detail Panel (Requests | Trends | Logs) ----------------------
     let tab_track = segmented_track()
         .child(

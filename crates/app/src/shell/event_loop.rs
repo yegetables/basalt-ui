@@ -545,6 +545,9 @@ impl BasaltShell {
                             shell.monitor.export_notice = Some(msg);
                             dirty = true;
                         }
+                        if shell.monitor.engine.tick(&shell.last_status) {
+                            dirty = true;
+                        }
                         if let Some(gw) = &shell.gateway {
                             let req_count = gw.summary().total_requests;
                             if req_count != shell.last_gateway_req_count {
