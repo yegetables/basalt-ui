@@ -355,6 +355,9 @@ pub struct Settings {
     /// Persistent user-curated library of model file paths added across one or more directories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_models: Vec<String>,
+    /// Model library paths the user pinned as favorites on the Models workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_models: Vec<String>,
     /// Custom raw CLI argument string passed directly to `basalt.exe`.
     #[serde(default)]
     pub custom_launch_args: String,
@@ -391,6 +394,7 @@ impl Default for Settings {
             models_download_dir: None,
             download_sources: default_download_sources(),
             library_models: Vec::new(),
+            pinned_models: Vec::new(),
             custom_launch_args: String::new(),
             app_auto_check_updates: true,
             app_auto_update: true,
@@ -588,6 +592,7 @@ mod tests {
             models_download_dir: Some("D:\\models".to_owned()),
             download_sources: default_download_sources(),
             library_models: vec!["D:\\models\\demo.basalt".to_owned()],
+            pinned_models: vec!["D:\\models\\demo.basalt".to_owned()],
             custom_launch_args: "serve --config basalt_config.json".to_owned(),
             app_auto_check_updates: true,
             app_auto_update: false,

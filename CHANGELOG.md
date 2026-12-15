@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The Models page is redesigned as a model workspace: a four-stat summary strip (library total, running, auto-load defaults, free VRAM), real-time search across model names, aliases, quantization tags, formats, and paths, filters for running / vision / MTP / pinned models, sorting by name, context fit, or file size, and pins persisted across sessions in Settings (`pinned_models`). Selecting a model opens an inspector with launch and preset-default switching, API alias & auto-load default editing, idle auto-unload, copy-path, and remove; a model without a bound config opens the Config Studio new-config flow in one click. The former API Models card is removed with its controls folded into the inspector; windows <=1080 wide stack the inspector below the list and <=720 switch model rows to a two-line layout.
 - The API Models panel moved from Settings to the Models page and is now scoped to the persistent model library: only user-added models (scan result "Add", import, or hub download) enter the hash index, while unadded scanned files and config references no longer do; startup prunes library-external entries from `profile/models.json` / `profile/api_models.json`, and removing a library entry prunes its aliases and auto-load defaults (a shared content hash survives until its last path is removed). Library rows keep only the remove action; model selection stays on the Workbench.
 
 ### Fixed
