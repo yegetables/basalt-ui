@@ -127,7 +127,7 @@ mod win_impl {
             // SAFETY: The thread already runs in an MTA apartment, so the documented
             // `COINIT_MULTITHREADED` initialization matches the existing state.
             let mta_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
-            own_apartment = mta_hr == S_OK;
+            own_apartment = mta_hr == S_OK || mta_hr == S_FALSE;
         }
         if !own_apartment {
             return false;
@@ -179,7 +179,10 @@ mod win_impl {
         let vtbl_ptr = unsafe { (*this).lp_vtbl };
         // SAFETY: `vtbl_ptr` is the vtable stored inside that live interface object.
         let vtbl = unsafe { &*vtbl_ptr };
-        let result = f(this);
+        // SAFETY: `this` is the live `ITaskbarList3` created above; `HrInit` must be called
+        // before any other `ITaskbarList` method.
+        let init_hr = unsafe { (vtbl.hr_init)(this) };
+        let result = init_hr == S_OK && f(this);
         // SAFETY: The interface was created by `CoCreateInstance` above and is released exactly
         // once here; the returned reference count is intentionally ignored.
         unsafe {
