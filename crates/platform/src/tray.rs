@@ -6,6 +6,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Window class of the hidden tray message window. Shared with the single-instance module,
+/// which locates a running instance's tray window by this class name to post its
+/// show-window signal.
+pub const TRAY_WINDOW_CLASS: &str = "BasaltUiTrayWindowClass";
+
 /// Actions triggered by the user from the system tray icon or its context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
@@ -150,7 +155,7 @@ mod win_impl {
         let thread_hwnd = Arc::clone(&hwnd_slot);
         let thread_ready = Arc::clone(&ready);
         crate::spawn_thread("basalt-tray", move || {
-            let class_name = to_wide("BasaltUiTrayWindowClass");
+            let class_name = to_wide(super::TRAY_WINDOW_CLASS);
             // SAFETY: Passing null returns the module handle for the current executable.
             let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
 
@@ -325,7 +330,20 @@ mod win_impl {
                 }
                 0
             }
-            _ => {
+            registered => {
+                // A second Basalt UI instance posts this registered message to ask the running
+                // instance to restore and focus its main window.
+                if registered == crate::single_instance::show_window_message() {
+                    // SAFETY: `GWLP_USERDATA` holds our `TrayContext` pointer while `hwnd` is alive.
+                    let ctx_ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayContext;
+                    if !ctx_ptr.is_null() {
+                        // SAFETY: `ctx_ptr` is valid for the lifetime of `hwnd`.
+                        let ctx = unsafe { &*ctx_ptr };
+                        (ctx.on_action)(TrayAction::OpenWindow);
+                    }
+                    return 0;
+                }
                 // SAFETY: Delegates all unhandled messages to Win32 default window procedure.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
@@ -424,7 +442,7 @@ mod win_impl {
                 )
             };
             let class_name = String::from_utf16_lossy(&class_buf[..class_len.max(0) as usize]);
-            if class_name == "BasaltUiTrayWindowClass" {
+            if class_name == super::TRAY_WINDOW_CLASS {
                 return 1;
             }
             // SAFETY: Reads the window style to target only top-level app windows (skipping

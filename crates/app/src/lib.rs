@@ -56,6 +56,7 @@ use basalt_platform::dialog::{
 use basalt_platform::hardware::{HardwareSnapshot, TelemetryHistory, probe_hardware};
 use basalt_platform::job::{resolve_relaunch_exe, spawn_detached_exe};
 use basalt_platform::net::{local_ipv4_addresses, preferred_display_host};
+use basalt_platform::single_instance::{SingleInstance, acquire};
 use basalt_platform::tray::{
     TrayAction, TrayHandle, TrayLabels, apply_app_icon_to_main_windows, set_launch_at_startup,
     set_main_windows_visible, spawn_tray,
@@ -8772,13 +8773,22 @@ fn apply_visual_settings(settings: &Settings) {
     rust_i18n::set_locale(settings.language.as_locale());
 }
 
-/// Starts the Basalt UI desktop application.
+/// Starts the Basalt UI desktop application, enforcing one instance per login session.
 #[expect(
     clippy::too_many_lines,
     reason = "initializes portable config, engine adoption, gateway retry loop, and GPUI window"
 )]
 pub fn run() -> ExitCode {
     app_log::init();
+
+    // Single instance: a second launch signals the running instance to show its window and exits
+    // before touching settings, engines, the gateway, the tray, or the GPUI window. The binding
+    // keeps the mutex guard alive until this function returns, i.e. until process exit.
+    let instance = acquire();
+    if let SingleInstance::AlreadyRunning = instance {
+        log::info!("another instance is already running; activated existing window");
+        return ExitCode::SUCCESS;
+    }
 
     let settings_path = basalt_platform::paths::settings_file().ok();
     let settings = settings_path
