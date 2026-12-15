@@ -6,6 +6,7 @@ mod construct;
 mod engine;
 mod event_loop;
 mod maintenance;
+mod preset_bar;
 mod presets;
 mod render;
 mod settings_actions;
