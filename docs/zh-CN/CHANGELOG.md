@@ -19,6 +19,7 @@
 - CLI 下载器（`hfd + aria2c`、`hf CLI`、ModelScope CLI）的外挂后台下载：生成的包装脚本在 UI 进程之外按源优先级回退执行，stdout/stderr 重定向到 `.basalt-download/download.log`，结束时原子写入 `.basalt-download/download.exit` 退出码标记；`profile/downloads.json` 记录进程身份（PID + 创建时间），重开的 UI 据此接管仍在运行的下载并自动校验关闭期间已完成的任务。单文件外挂任务失败后自动回退内置 HTTP 下载器：先清理残留的 `.aria2` 和未完成 CLI 产物（保留 `.part`），将任务的 downloader 持久化为 `BuiltinHttp`，随后在 UI 进程内继续下载；若 HTTP 回退期间桌面退出，重启后任务为 `Paused`，手动「继续」会从保留的 `.part` 发送 HTTP `Range` 续传，而不会重试 CLI。未完成的多文件任务暂停，暂停/取消仍终止整棵进程树。结构化 info/debug 日志覆盖启动归一化、外挂对账、回退清理、HTTP 续传和手动继续决策。
 - 任务栏推理进度指示：只要有 `/v1/chat/completions` 请求在途（内置对话或任意外部 API 客户端均计入），即在 Windows 任务栏图标下显示原生不确定进度动画（`ITaskbarList3::SetProgressState` + `TBPF_INDETERMINATE`）；最后一个请求结束或应用退出时恢复普通运行指示。模型加载与等待阶段不触发；期望状态取自网关在途遥测，且仅在变化时调用平台 API。
 - 按 Windows 登录会话单实例：第二次启动 `basalt-ui.exe` 时检测到命名会话互斥量（`Local\BasaltUI-SingleInstance`），向已运行实例的隐藏托盘窗口发送注册消息使其恢复并激活主窗口，随后立即退出，不再初始化设置、引擎、网关、托盘或第二个窗口。互斥量创建/打开失败时放行启动（仅记录 warning，fail-open）；开发时可用 `BASALT_UI_ALLOW_MULTI=1` 跳过检查。
+- 启动引擎前的 Basalt 0.8.0+ doctor 预检：在后台线程运行 `basalt doctor --json` 并按 generation 丢弃过期结果；cuBLAS、驱动、GPU、Python、配置、模型、端口等 `fail` 检查会阻止拉起引擎并在工作台横幅原样显示 doctor 的修复行，附带「重新检测」「打开 CUDA 下载页」「安装 Python 依赖」按钮；仅有 `warn` 时允许启动并显示较柔和警告横幅；旧引擎不支持或 doctor 出错时 fail-open 回退原有启动流程；可执行文件、配置、模型变化或引擎更新完成后会自动重新预检。
 
 ### 变更
 

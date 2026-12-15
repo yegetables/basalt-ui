@@ -215,7 +215,7 @@ fn rust_source_files_are_line_ratcheted() {
         ("crates/ui/src/text_input.rs", 1406),
         ("crates/app/src/config_editor.rs", 1017),
         ("crates/engines/src/updater.rs", 1005),
-        ("crates/app/src/lib.rs", 992),
+        ("crates/app/src/lib.rs", 514),
     ];
 
     let root = workspace_root();

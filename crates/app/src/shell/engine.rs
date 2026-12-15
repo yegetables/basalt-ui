@@ -17,6 +17,7 @@ use basalt_ui::components::{Button, ButtonSize, ButtonVariant};
 use basalt_ui::theme;
 use gpui::{Context, ParentElement, Styled, div};
 
+use crate::shell::doctor_preflight::PendingEngineLaunch;
 use crate::{BasaltShell, api_models, compose_launch_args, compose_plan_a_launch_args};
 
 impl BasaltShell {
@@ -157,17 +158,15 @@ impl BasaltShell {
                 .unwrap_or_else(|| "local-model".to_owned())
         });
 
-        self.api_runtime
-            .note_manual_start(&label, manual_model_path.as_deref(), api_hash);
-        if let Err(err) = self.supervisor.start(label, &spec) {
-            self.api_runtime.note_manual_start_failed();
-            self.notice = Some(err.to_string());
-        } else {
-            self.notice = None;
-            self.sync_gateway_metadata(cx);
-        }
-        self.last_status = self.supervisor.status();
-        cx.notify();
+        self.begin_engine_launch(
+            PendingEngineLaunch {
+                spec,
+                label,
+                manual_model_path,
+                api_hash,
+            },
+            cx,
+        );
     }
 
     pub(crate) fn effective_basalt_exe_path(&self, cx: &Context<Self>) -> Option<String> {
