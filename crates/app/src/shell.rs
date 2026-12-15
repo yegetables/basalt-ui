@@ -1,5 +1,6 @@
 //! Shell-side split of `BasaltShell`: construction, the lightweight UI polling
 //! loop, engine and Python env methods, and the root render dispatch.
+mod api_ui;
 mod chrome;
 mod config;
 mod construct;
