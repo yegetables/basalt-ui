@@ -4,7 +4,7 @@
 //! (see Basalt's `docs/platforms.md`). This module inspects the engine's dependency manifest
 //! (modern `pyproject.toml` + optional `uv.lock`, or legacy `requirements.txt`) and `.venv`,
 //! resolves `uv` in strict priority order (**user-configured > system PATH >
-//! `data/tools/uv.exe`**), and runs non-blocking streaming installs via `uv sync` or
+//! `data/tools/uv.exe`**), and runs non-blocking streaming installs via `uv sync --locked` or
 //! `uv venv` + `uv pip` (with optional on-demand `uv.exe` download or system
 //! `python -m venv` + `pip` fallback).
 
@@ -73,6 +73,8 @@ pub struct CommandSpec {
     pub args: Vec<String>,
     /// Working directory for the process.
     pub cwd: PathBuf,
+    /// Extra environment variables applied to the subprocess.
+    pub env: Vec<(String, String)>,
 }
 
 /// Result of inspecting a Basalt installation's `.venv` against its dependency manifest.
@@ -538,6 +540,7 @@ pub fn build_uv_install_commands(
                         root.join(".venv").to_string_lossy().into_owned(),
                     ],
                     cwd: root.to_path_buf(),
+                    env: Vec::new(),
                 });
             }
             let venv_python = venv_python_path(root);
@@ -554,25 +557,23 @@ pub fn build_uv_install_commands(
                     mirror.index_url().to_owned(),
                 ],
                 cwd: root.to_path_buf(),
+                env: Vec::new(),
             });
             commands
         }
         DependencyManifest::UvProject { lock, .. } => {
-            let mut args = vec![
-                "sync".to_owned(),
-                "--no-dev".to_owned(),
-                "--default-index".to_owned(),
-                mirror.index_url().to_owned(),
-                "--link-mode".to_owned(),
-                "copy".to_owned(),
-            ];
+            let mut args = vec!["sync".to_owned(), "--no-dev".to_owned()];
             if lock.is_some() {
-                args.push("--frozen".to_owned());
+                args.push("--locked".to_owned());
             }
             vec![CommandSpec {
                 program: uv_exe.to_path_buf(),
                 args,
                 cwd: root.to_path_buf(),
+                env: vec![
+                    ("UV_DEFAULT_INDEX".to_owned(), mirror.index_url().to_owned()),
+                    ("UV_LINK_MODE".to_owned(), "copy".to_owned()),
+                ],
             }]
         }
     }
@@ -681,6 +682,9 @@ pub fn install_with_system_pip(
 fn run_command_spec(spec: CommandSpec, on_log: &mut dyn FnMut(String)) -> Result<(), String> {
     let mut cmd = new_hidden_command(&spec.program);
     cmd.args(&spec.args).current_dir(&spec.cwd);
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
     run_streaming_command(cmd, on_log)
 }
 

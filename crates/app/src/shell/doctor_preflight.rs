@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use basalt_engines::contract::LaunchSpec;
 use basalt_engines::doctor::{
-    DoctorCheckStatus, DoctorError, DoctorOutcome, DoctorReport, DoctorRequest, run_doctor,
+    DoctorCheck, DoctorCheckStatus, DoctorError, DoctorOutcome, DoctorReport, DoctorRequest,
+    run_doctor,
 };
 use basalt_ui::components::{Button, ButtonSize, ButtonVariant};
 use basalt_ui::theme;
@@ -164,6 +165,7 @@ pub(crate) fn report_has_failed_check(report: &DoctorReport, id: &str) -> bool {
 }
 
 /// Preserves doctor's verbatim check messages, one per failed check.
+#[cfg(test)]
 pub(crate) fn failed_check_lines(report: &DoctorReport) -> Vec<String> {
     report
         .failed_checks()
@@ -173,12 +175,52 @@ pub(crate) fn failed_check_lines(report: &DoctorReport) -> Vec<String> {
 }
 
 /// Preserves doctor's verbatim check messages, one per warning check.
+#[cfg(test)]
 pub(crate) fn warning_check_lines(report: &DoctorReport) -> Vec<String> {
     report
         .warnings()
         .into_iter()
         .map(|check| format!("{}: {}", check.id, check.message))
         .collect()
+}
+
+/// Localized title and repair guidance for a doctor check id.
+pub(crate) fn check_guidance(id: &str) -> Option<String> {
+    match id {
+        "driver" => Some(rust_i18n::t!("doctor.check_driver_hint").into_owned()),
+        "gpu" => Some(rust_i18n::t!("doctor.check_gpu_hint").into_owned()),
+        "cublas" => Some(rust_i18n::t!("doctor.check_cublas_hint").into_owned()),
+        "ram" => Some(rust_i18n::t!("doctor.check_ram_hint").into_owned()),
+        "python" => Some(rust_i18n::t!("doctor.check_python_hint").into_owned()),
+        "config" => Some(rust_i18n::t!("doctor.check_config_hint").into_owned()),
+        "model" => Some(rust_i18n::t!("doctor.check_model_hint").into_owned()),
+        "port" => Some(rust_i18n::t!("doctor.check_port_hint").into_owned()),
+        "web_port" => Some(rust_i18n::t!("doctor.check_web_port_hint").into_owned()),
+        "disk" => Some(rust_i18n::t!("doctor.check_disk_hint").into_owned()),
+        "arguments" => Some(rust_i18n::t!("doctor.check_arguments_hint").into_owned()),
+        _ => None,
+    }
+}
+
+fn check_lines_with_guidance<'a>(checks: impl Iterator<Item = &'a DoctorCheck>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for check in checks {
+        if let Some(guidance) = check_guidance(&check.id) {
+            lines.push(guidance);
+        }
+        lines.push(format!("{}: {}", check.id, check.message));
+    }
+    lines
+}
+
+/// Localized failure guidance followed by doctor's verbatim messages.
+pub(crate) fn failed_banner_lines(report: &DoctorReport) -> Vec<String> {
+    check_lines_with_guidance(report.failed_checks().into_iter())
+}
+
+/// Localized warning guidance followed by doctor's verbatim messages.
+pub(crate) fn warning_banner_lines(report: &DoctorReport) -> Vec<String> {
+    check_lines_with_guidance(report.warnings().into_iter())
 }
 
 impl BasaltShell {
@@ -352,7 +394,7 @@ impl BasaltShell {
         if let Some(state) = &self.doctor_state
             && let Some(report) = state.report()
         {
-            lines.extend(failed_check_lines(report));
+            lines.extend(failed_banner_lines(report));
         }
         lines.join("\n")
     }
@@ -403,7 +445,7 @@ impl BasaltShell {
             | DoctorPreflightState::Error(_) => return None,
             DoctorPreflightState::Warned(report) => (
                 rust_i18n::t!("doctor.warn_title").into_owned(),
-                warning_check_lines(report),
+                warning_banner_lines(report),
                 theme::signal(),
                 theme::signal_line(),
                 div().flex().flex_row().items_center().gap(theme::s_6()),
@@ -445,7 +487,7 @@ impl BasaltShell {
                 }
                 (
                     rust_i18n::t!("doctor.fail_title").into_owned(),
-                    failed_check_lines(report),
+                    failed_banner_lines(report),
                     theme::danger(),
                     theme::danger(),
                     actions,
@@ -701,5 +743,21 @@ mod tests {
                 "cublas: cuBLAS was not found; install CUDA 13",
             ]
         );
+    }
+
+    #[test]
+    fn banner_lines_add_localized_guidance_and_keep_raw_messages() {
+        let report = cublas_fail_report();
+        let lines = failed_banner_lines(&report);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("cublas64_13.dll"));
+        assert!(lines[0].contains("cublasLt64_13.dll"));
+        assert_eq!(lines[1], "cublas: cuBLAS was not found; install CUDA 13");
+
+        let warn = warn_report();
+        let lines = warning_banner_lines(&warn);
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].is_empty());
+        assert_eq!(lines[1], "ram: RAM: 8 GiB total, 4 GiB available");
     }
 }
