@@ -2,15 +2,11 @@
 //! diffs, external-change detection, preset binding, and VRAM fit estimation.
 //!
 //! The studio only ever shows config files whose `models[0].model` matches the current
-//! model (case-insensitive `path_key` comparison), plus in-memory drafts that have not
-//! been saved yet. All read-only shell context (selected model, presets, effective
-//! config path, GPU inventory) is pushed in by the shell; this entity never reaches
-//! back into the shell directly except through two shared event channels:
+//! model, plus in-memory drafts that have not been saved yet. All read-only shell context
+//! is pushed in by the shell; this entity never reaches back except through two channels:
 //!
-//! - `alias_events`: shared with the Workbench config editor; saving here pushes a
-//!   `ConfigAliasChange` that the shell tick loop forwards to the API runtime.
-//! - `preset_binding_requests`: studio-only channel; the shell tick loop applies
-//!   `set_preset_config_path` + `persist_presets` when a request is queued.
+//! - `alias_events`: shared with the Workbench config editor; saving pushes a `ConfigAliasChange` the shell tick loop forwards to the API runtime.
+//! - `preset_binding_requests`: studio-only channel; the shell tick loop applies `set_preset_config_path` + `persist_presets` when a request is queued.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,8 +18,7 @@ use basalt_platform::dialog::open_in_default_editor;
 use basalt_ui::components::{
     Button, ButtonSize, ButtonVariant, Card, SegmentOption, segmented_track,
 };
-use basalt_ui::text_input::TextInput;
-use basalt_ui::theme;
+use basalt_ui::{text_input::TextInput, theme};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement, IntoElement,
@@ -38,12 +33,11 @@ use crate::config_editor::GpuChoice;
 /// Interval between throttled config-directory rescans and external-change checks.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
+mod gpu_plan;
 mod validation;
 
-use validation::{
-    DiffRow, StudioIssue, StudioValidation, changed_field_keys, diff_rows, field_value,
-    parse_optional_bool, parse_plain_uint, set_field_value, validate_studio_config,
-};
+#[allow(clippy::wildcard_imports)]
+use validation::*;
 
 /// Extracts `models[0].model` from a raw config JSON string.
 #[must_use]
@@ -487,6 +481,7 @@ pub(crate) struct ConfigStudio {
     preset_binding_requests: Arc<Mutex<Vec<PresetBindingRequest>>>,
     last_refresh: Instant,
     back_requested: bool,
+    gpu_plan: gpu_plan::GpuPlanUi,
 }
 
 impl ConfigStudio {
@@ -595,6 +590,7 @@ impl ConfigStudio {
                 .checked_sub(REFRESH_INTERVAL)
                 .unwrap_or_else(Instant::now),
             back_requested: false,
+            gpu_plan: gpu_plan::GpuPlanUi::default(),
         }
     }
 
@@ -672,6 +668,7 @@ impl ConfigStudio {
         }
         self.sync_search_query(cx);
         self.sync_draft_from_inputs(cx);
+        gpu_plan::on_studio_tick(self, cx);
         if Instant::now().duration_since(self.last_refresh) < REFRESH_INTERVAL {
             return;
         }
@@ -2623,7 +2620,7 @@ impl ConfigStudio {
                     ),
             );
         }
-        col
+        gpu_plan::append_engine_plan_section(col, self)
     }
 
     fn render_file_ops_card(&mut self, cx: &mut Context<Self>) -> Card {

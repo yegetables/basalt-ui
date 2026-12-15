@@ -20,6 +20,7 @@
 - 任务栏推理进度指示：只要有 `/v1/chat/completions` 请求在途（内置对话或任意外部 API 客户端均计入），即在 Windows 任务栏图标下显示原生不确定进度动画（`ITaskbarList3::SetProgressState` + `TBPF_INDETERMINATE`）；最后一个请求结束或应用退出时恢复普通运行指示。模型加载与等待阶段不触发；期望状态取自网关在途遥测，且仅在变化时调用平台 API。
 - 按 Windows 登录会话单实例：第二次启动 `basalt-ui.exe` 时检测到命名会话互斥量（`Local\BasaltUI-SingleInstance`），向已运行实例的隐藏托盘窗口发送注册消息使其恢复并激活主窗口，随后立即退出，不再初始化设置、引擎、网关、托盘或第二个窗口。互斥量创建/打开失败时放行启动（仅记录 warning，fail-open）；开发时可用 `BASALT_UI_ALLOW_MULTI=1` 跳过检查。
 - 启动引擎前的 Basalt 0.8.0+ doctor 预检：在后台线程运行 `basalt doctor --json` 并按 generation 丢弃过期结果；cuBLAS、驱动、GPU、Python、配置、模型、端口等 `fail` 检查会阻止拉起引擎并在工作台横幅原样显示 doctor 的修复行，附带「重新检测」「打开 CUDA 下载页」「安装 Python 依赖」按钮；仅有 `warn` 时允许启动并显示较柔和警告横幅；旧引擎不支持或 doctor 出错时 fail-open 回退原有启动流程；可执行文件、配置、模型变化或引擎更新完成后会自动重新预检。
+- 配置工作室显存卡片并列展示引擎自身口径的显存规划：Basalt 0.8.0 `--gpu-plan` 在后台线程 dry-run 预演启动显存（不读权重），draft 启动字段变化时防抖重查、同一时间仅一个在途请求、generation 丢弃过期结果；展示 fits/ram/no 结论与引擎拒绝原因原文、各卡权重/KV/专家/缓冲占用（GiB）、内存专家层、各 KV 格式最大上下文，以及所用参数与快照时间。`"memory": null` 时展示引擎给出的 `memory_reason`；旧引擎或探测失败时 fail-open 回退启发式估算并明确标注，均不阻塞保存与启动。
 
 - 监控页引擎运行指标与对话缓存清空：引擎 Ready 时后台轮询 Basalt 0.8.0+ `GET /metrics`（容错 Prometheus 解析：队列等待 histogram 计数/平均/近似 p95、KV 缓存已用/容量/峰值/使用率、请求 slots 与运行/等待及高水位、按原因统计的 KV 拒绝次数、preemption 计数），并用可选 `/v1/status` 回退补齐 slots 与弹性 KV 容量；旧引擎（404）或连接失败时优雅降级为不可用提示，不影响现有监控面板；二次确认的「清空对话缓存」操作在后台线程调用 `POST /v1/cache/clear`，显示 totals/每模型数字与原始响应或引擎错误原文，完成后刷新指标。
 

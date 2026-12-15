@@ -205,7 +205,7 @@ fn bilingual_docs_headings_in_sync() {
 fn rust_source_files_are_line_ratcheted() {
     const MAX_NEW_FILE_LINES: usize = 1_000;
     const LEGACY_FILE_CAPS: &[(&str, usize)] = &[
-        ("crates/app/src/config_studio.rs", 3885),
+        ("crates/app/src/config_studio.rs", 3882),
         ("crates/app/src/lifecycle.rs", 3701),
         ("crates/app/src/monitor.rs", 3419),
         ("crates/app/src/hub.rs", 2771),

@@ -175,8 +175,10 @@ impl BasaltShell {
             free_vram_mib: hw.gpus.first().map_or(0, |g| g.free_vram_mib),
             available_ram_mib: hw.available_ram_mib,
         };
+        let engine_exe = self.active_basalt_exe_path(cx);
         self.config_studio.update(cx, |studio, cx| {
             studio.set_context(context, cx);
+            studio.set_gpu_plan_exe(engine_exe, cx);
         });
     }
 
