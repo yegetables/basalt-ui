@@ -7,3 +7,4 @@ mod event_loop;
 mod maintenance;
 mod presets;
 mod render;
+mod settings_actions;
