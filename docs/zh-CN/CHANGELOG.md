@@ -9,6 +9,7 @@
 
 ### 新增
 
+- 支持 Basalt 0.8.0+ 发行版的 Python 环境：引擎根目录含 `pyproject.toml`（及可选 `uv.lock`）时通过 `uv sync --no-dev --default-index <镜像> --link-mode copy` 同步（存在 lockfile 时附加 `--frozen`），旧版 `requirements.txt` 仍沿用 `uv venv` + `uv pip install -r` 流程；本机 Python pip 回退直接安装 `[project] dependencies`，并在引擎更新或引擎路径切换后自动检测依赖（一次性自动安装，下载 uv 仍需用户确认）。
 - 配置工作室页面（侧边栏位于模型与对话之间）：逐模型编辑 `profile/configs/*.json`，含按模型筛选的文件列表、结构化表单与原始 JSON 双模式、字段实时校验与提示、保存前差异确认、外部修改检测（重新加载/保留编辑/查看差异）、默认预设绑定、生效链路总览与粗略显存适配估算。
 - 本机 OpenAI 兼容网关的 API 模型：按模型内容 hash 索引的共享别名（`profile/models.json` + `profile/api_models.json`），面板/工作台别名编辑与配置 JSON（`models[0].alias`）及外部直接编辑双向同步，每个别名绑定单一自动加载默认模型。
 - `/v1/chat/completions` 按需自动加载：别名必须精确匹配（仅忽略大小写；未知/缺失返回 400 并列出可用别名），single-flight 加载且等待上限 180 秒；加载或运行其他模型时返回明确冲突错误而不热切换；仅当请求返回 2xx 且 prompt/completion token 均为正时更新最近成功时间。
