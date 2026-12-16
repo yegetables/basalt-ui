@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - External-file readiness detection now ignores artifacts with `.aria2` control or `.part` companion files, preventing in-progress aria2c sparse files (already allocated at final length) from being verified prematurely; the manual "check files" action uses the same sidecar-aware rule.
 - The Monitor/Workbench inference banner ("NEURAL CORE") now keeps one fixed height in both idle and inferring states: both render the same fixed two-row skeleton (status row + pulse bar), long status text truncates instead of wrapping, and the standby state shows a same-height calm flatline, so the cards and tables below no longer shift when inference starts or stops.
 
+- Config Studio no longer flags omitted sampling fields: `temperature`, `top-p`, `top-k`, `min-p`, and `repetition-penalty` are all optional, and blank values keep the Basalt engine defaults (0.6 / 0.95 / 20 / 0 / 1.0); a hint line under the sampling section explains this, and non-blank values are still range-checked.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

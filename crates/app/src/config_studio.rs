@@ -1817,6 +1817,7 @@ impl ConfigStudio {
                     )),
             );
 
+        let sampling_hint = rust_i18n::t!("config_studio.sampling_defaults_hint").into_owned();
         let sampling_section = div()
             .flex()
             .flex_col()
@@ -1864,7 +1865,8 @@ impl ConfigStudio {
                         changed.contains("repetition-penalty"),
                         error_for("repetition-penalty"),
                     )),
-            );
+            )
+            .child(theme::type_caption(div()).child(sampling_hint));
 
         div()
             .flex()
@@ -3394,14 +3396,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_required_sampling_field_is_an_error() {
+    fn blank_sampling_fields_use_engine_defaults() {
         let mut cfg = sample_config();
         cfg.temperature = String::new();
-        assert!(
-            validate_studio_config(&cfg)
-                .error_for("temperature")
-                .is_some()
-        );
+        let validation = validate_studio_config(&cfg);
+        assert!(validation.is_clean(), "{:?}", validation.errors);
     }
 
     #[test]

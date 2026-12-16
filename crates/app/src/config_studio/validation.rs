@@ -150,8 +150,26 @@ fn is_valid_kv_pool_count(raw: &str) -> bool {
             .is_ok_and(|n| n.saturating_mul(multiplier) > 0)
 }
 
-/// Validates one draft config. Mirrors the prototype semantics: alias and the four
-/// sampling defaults are required; every other field is optional but validated when set.
+/// Validates an optional sampling field: blank (or whitespace-only) means "use the Basalt
+/// engine default" and passes; a non-blank value must parse as a float inside `in_range`.
+fn validate_optional_float(
+    errors: &mut Vec<StudioIssue>,
+    raw: &str,
+    field: &'static str,
+    message_key: &'static str,
+    in_range: impl Fn(f64) -> bool,
+) {
+    if raw.trim().is_empty() {
+        return;
+    }
+    if !parse_loose_float(raw).is_some_and(in_range) {
+        errors.push(StudioIssue { field, message_key });
+    }
+}
+
+/// Validates one draft config. Alias is required; every other field is optional but
+/// validated when set. Blank sampling fields mean "use the Basalt engine defaults"
+/// (temperature 0.6, top-p 0.95, top-k 20, min-p 0, repetition-penalty 1.0).
 #[must_use]
 #[expect(
     clippy::too_many_lines,
@@ -205,25 +223,22 @@ pub(crate) fn validate_studio_config(cfg: &EditableBasaltConfig) -> StudioValida
         }
     }
 
-    // temperature: required, [0, 2].
-    let temperature = field_value(cfg, "temperature");
-    match parse_loose_float(temperature) {
-        Some(v) if (0.0..=2.0).contains(&v) => {}
-        _ => errors.push(StudioIssue {
-            field: "temperature",
-            message_key: "config_studio.err_temperature",
-        }),
-    }
-
-    // top-p: required, (0, 1].
-    let top_p = field_value(cfg, "top-p");
-    match parse_loose_float(top_p) {
-        Some(v) if v > 0.0 && v <= 1.0 => {}
-        _ => errors.push(StudioIssue {
-            field: "top-p",
-            message_key: "config_studio.err_top_p",
-        }),
-    }
+    // Sampling knobs: blank means "use the Basalt engine default" and is valid;
+    // a non-blank value must stay inside the documented range.
+    validate_optional_float(
+        &mut errors,
+        &field_value(cfg, "temperature"),
+        "temperature",
+        "config_studio.err_temperature",
+        |v| (0.0..=2.0).contains(&v),
+    );
+    validate_optional_float(
+        &mut errors,
+        &field_value(cfg, "top-p"),
+        "top-p",
+        "config_studio.err_top_p",
+        |v| v > 0.0 && v <= 1.0,
+    );
 
     // top-k: optional positive integer.
     let top_k = field_value(cfg, "top-k");
@@ -234,25 +249,20 @@ pub(crate) fn validate_studio_config(cfg: &EditableBasaltConfig) -> StudioValida
         });
     }
 
-    // min-p: required, [0, 1].
-    let min_p = field_value(cfg, "min-p");
-    match parse_loose_float(min_p) {
-        Some(v) if (0.0..=1.0).contains(&v) => {}
-        _ => errors.push(StudioIssue {
-            field: "min-p",
-            message_key: "config_studio.err_min_p",
-        }),
-    }
-
-    // repetition-penalty: required, (0, 2].
-    let rep = field_value(cfg, "repetition-penalty");
-    match parse_loose_float(rep) {
-        Some(v) if v > 0.0 && v <= 2.0 => {}
-        _ => errors.push(StudioIssue {
-            field: "repetition-penalty",
-            message_key: "config_studio.err_rep_penalty",
-        }),
-    }
+    validate_optional_float(
+        &mut errors,
+        &field_value(cfg, "min-p"),
+        "min-p",
+        "config_studio.err_min_p",
+        |v| (0.0..=1.0).contains(&v),
+    );
+    validate_optional_float(
+        &mut errors,
+        &field_value(cfg, "repetition-penalty"),
+        "repetition-penalty",
+        "config_studio.err_rep_penalty",
+        |v| v > 0.0 && v <= 2.0,
+    );
 
     // reasoning-budget-tokens: optional non-negative integer.
     let budget = field_value(cfg, "reasoning-budget-tokens");
@@ -439,4 +449,129 @@ pub(crate) fn diff_rows(old: &EditableBasaltConfig, new: &EditableBasaltConfig) 
             field,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shape of saved profile configs: sampling knobs omitted entirely,
+    /// relying on Basalt engine defaults.
+    const PROFILE_JSON: &str = r#"{
+  "version": 2,
+  "engine": { "max-context": 256000, "expert-cache": "auto", "prefill": 16384 },
+  "models": [
+    {
+      "model": "D:/models/Qwen4.basalt",
+      "alias": "qwen4-35b",
+      "gpu": "0",
+      "kv": "nvfp4",
+      "fit-max-tokens": true,
+      "reasoning-budget-tokens": 2048,
+      "vision": "dynamic"
+    }
+  ],
+  "server": { "host": "127.0.0.1", "port": 51263 }
+}"#;
+
+    fn profile_config() -> EditableBasaltConfig {
+        EditableBasaltConfig::from_json_str(PROFILE_JSON).expect("profile JSON must parse")
+    }
+
+    #[test]
+    fn omitted_sampling_fields_are_clean() {
+        let validation = validate_studio_config(&profile_config());
+        assert!(validation.is_clean(), "{:?}", validation.errors);
+        for field in [
+            "temperature",
+            "top-p",
+            "top-k",
+            "min-p",
+            "repetition-penalty",
+        ] {
+            assert_eq!(
+                validation.error_for(field),
+                None,
+                "unexpected {field} error"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_only_sampling_fields_are_clean() {
+        let mut cfg = profile_config();
+        cfg.temperature = "  ".to_owned();
+        cfg.top_p = "\t".to_owned();
+        cfg.min_p = " ".to_owned();
+        cfg.repetition_penalty = "  ".to_owned();
+        cfg.top_k = " ".to_owned();
+        let validation = validate_studio_config(&cfg);
+        assert!(validation.is_clean(), "{:?}", validation.errors);
+    }
+
+    #[test]
+    fn out_of_range_sampling_values_are_errors() {
+        let mut cfg = profile_config();
+        cfg.temperature = "2.5".to_owned();
+        assert!(
+            validate_studio_config(&cfg)
+                .error_for("temperature")
+                .is_some()
+        );
+        cfg.temperature = "-0.1".to_owned();
+        assert!(
+            validate_studio_config(&cfg)
+                .error_for("temperature")
+                .is_some()
+        );
+        cfg.top_p = "0.0".to_owned();
+        assert!(validate_studio_config(&cfg).error_for("top-p").is_some());
+        cfg.top_p = "1.0001".to_owned();
+        assert!(validate_studio_config(&cfg).error_for("top-p").is_some());
+        cfg.min_p = "1.5".to_owned();
+        assert!(validate_studio_config(&cfg).error_for("min-p").is_some());
+        cfg.repetition_penalty = "0.0".to_owned();
+        assert!(
+            validate_studio_config(&cfg)
+                .error_for("repetition-penalty")
+                .is_some()
+        );
+        cfg.repetition_penalty = "2.5".to_owned();
+        assert!(
+            validate_studio_config(&cfg)
+                .error_for("repetition-penalty")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn boundary_sampling_values_are_clean() {
+        let mut cfg = profile_config();
+        cfg.temperature = "0.0".to_owned();
+        cfg.top_p = "1.0".to_owned();
+        cfg.min_p = "1.0".to_owned();
+        cfg.repetition_penalty = "2.0".to_owned();
+        let validation = validate_studio_config(&cfg);
+        assert!(validation.is_clean(), "{:?}", validation.errors);
+        cfg.temperature = "2.0".to_owned();
+        cfg.min_p = "0.0".to_owned();
+        let validation = validate_studio_config(&cfg);
+        assert!(validation.is_clean(), "{:?}", validation.errors);
+    }
+
+    #[test]
+    fn empty_sampling_fields_are_omitted_from_saved_json() {
+        let mut cfg = profile_config();
+        set_field_value(&mut cfg, "temperature", "0.7");
+        set_field_value(&mut cfg, "top-p", "  ");
+        set_field_value(&mut cfg, "min-p", " ");
+        set_field_value(&mut cfg, "repetition-penalty", " ");
+        let saved = serde_json::from_str::<serde_json::Value>(&cfg.to_pretty_json())
+            .expect("saved JSON must parse");
+        let model = &saved["models"][0];
+        assert_eq!(model["temperature"], serde_json::json!(0.7));
+        for key in ["top-p", "top-k", "min-p", "repetition-penalty"] {
+            assert!(model.get(key).is_none(), "{key} should be omitted");
+        }
+    }
 }
