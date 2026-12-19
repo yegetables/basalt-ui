@@ -183,13 +183,27 @@ fn selects_uv_sync_command_for_uv_project() {
     assert_eq!(cmds.len(), 1);
     assert_eq!(cmds[0].program, uv);
     assert_eq!(cmds[0].cwd, root);
-    assert_eq!(cmds[0].args, vec!["sync", "--no-dev", "--locked"]);
+    assert_eq!(cmds[0].args, vec!["sync", "--no-dev", "--frozen"]);
     assert_eq!(
         cmds[0].env,
         vec![
             (
                 "UV_DEFAULT_INDEX".to_owned(),
                 "https://pypi.tuna.tsinghua.edu.cn/simple".to_owned()
+            ),
+            ("UV_LINK_MODE".to_owned(), "copy".to_owned()),
+        ]
+    );
+
+    let cmds = build_uv_install_commands(&uv, root, &with_lock, PypiMirror::Official, true);
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].args, vec!["sync", "--no-dev", "--locked"]);
+    assert_eq!(
+        cmds[0].env,
+        vec![
+            (
+                "UV_DEFAULT_INDEX".to_owned(),
+                "https://pypi.org/simple".to_owned()
             ),
             ("UV_LINK_MODE".to_owned(), "copy".to_owned()),
         ]

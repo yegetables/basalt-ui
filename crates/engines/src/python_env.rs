@@ -564,7 +564,14 @@ pub fn build_uv_install_commands(
         DependencyManifest::UvProject { lock, .. } => {
             let mut args = vec!["sync".to_owned(), "--no-dev".to_owned()];
             if lock.is_some() {
-                args.push("--locked".to_owned());
+                // uv treats an alternate default index as a reason to relock; `--locked` then
+                // fails even when the lockfile is valid. Use `--frozen` with non-default mirrors
+                // (still verifies every pinned version) and keep `--locked` for official PyPI.
+                if mirror == PypiMirror::Official {
+                    args.push("--locked".to_owned());
+                } else {
+                    args.push("--frozen".to_owned());
+                }
             }
             vec![CommandSpec {
                 program: uv_exe.to_path_buf(),

@@ -268,13 +268,18 @@ impl BasaltShell {
 
     pub(crate) fn current_basalt_version(&self, cx: &Context<Self>) -> Option<String> {
         let exe = self.active_basalt_exe_path(cx);
+        // The active executable path is authoritative after a versioned-sibling update;
+        // telemetry may still report the previously discovered version.
+        if let Some(version) = infer_local_version(exe.as_deref(), None) {
+            return Some(version);
+        }
         let probed = self
             .telemetry
             .lock()
             .discovered_exe
             .as_ref()
             .and_then(|b| b.version.clone());
-        infer_local_version(exe.as_deref(), probed.as_deref())
+        infer_local_version(None, probed.as_deref())
     }
 
     pub(crate) fn check_basalt_update(&mut self, cx: &mut Context<Self>) {

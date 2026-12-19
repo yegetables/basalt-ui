@@ -214,7 +214,7 @@ fn rust_source_files_are_line_ratcheted() {
         ("crates/engines/src/toolchain.rs", 1621),
         ("crates/ui/src/text_input.rs", 1406),
         ("crates/app/src/config_editor.rs", 1017),
-        ("crates/engines/src/updater.rs", 1005),
+        ("crates/engines/src/updater.rs", 903),
         ("crates/app/src/lib.rs", 514),
     ];
 
